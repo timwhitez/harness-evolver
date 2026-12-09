@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from harness.url_safety import canonical_endpoint_host
-
 
 MODEL_SCOPE_KEYS = (
     "provider",
@@ -154,3 +154,103 @@ def _base_url_host(base_url: str) -> str:
         return ""
     resolved = canonical_endpoint_host(text)
     return resolved if resolved is not None else "<invalid>"
+
+_FLASH_TIER_MARKERS = ("flash", "mini", "haiku", "lite", "nano", "small")
+_STRONG_TIER_MARKERS = (
+    "pro", "opus", "sonnet", "gpt-5", "o1", "o3", "o4", "reasoner", "max", "ultra",
+)
+
+
+def parse_model_scope(model_scope: str) -> dict[str, str]:
+    """Parse a canonical ``key=value|...`` model_scope string into a field dictionary."""
+    canon = canonicalize_model_scope(model_scope)
+    parsed: dict[str, str] = {}
+    for segment in str(canon or "").split("|"):
+        if "=" not in segment:
+            continue
+        key, value = segment.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key in MODEL_SCOPE_KEYS and value:
+            parsed[key] = value
+    return parsed
+
+
+def infer_model_tier(config_or_scope: Mapping[str, Any] | str | None) -> str:
+    """Classify a model config or canonical scope as ``flash``, ``strong``, or ``unspecified``."""
+    if isinstance(config_or_scope, Mapping):
+        explicit = (
+            str(config_or_scope.get("tier") or config_or_scope.get("model_tier") or "")
+            .strip()
+            .lower()
+        )
+        if explicit in {"flash", "strong"}:
+            return explicit
+        model_name = str(config_or_scope.get("model") or "").strip().lower()
+    elif isinstance(config_or_scope, str):
+        parsed = parse_model_scope(config_or_scope)
+        model_name = str(parsed.get("model") or config_or_scope).strip().lower()
+    else:
+        return "unspecified"
+
+    if not model_name:
+        return "unspecified"
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", model_name) if tok]
+    joined = "-".join(tokens)
+    if any(tok in _FLASH_TIER_MARKERS for tok in tokens) or any(
+        marker in joined for marker in ("-flash", "-mini", "-haiku", "-lite", "-nano")
+    ):
+        return "flash"
+    if any(tok in _STRONG_TIER_MARKERS for tok in tokens) or any(
+        joined.startswith(prefix) for prefix in ("gpt-5", "o1", "o3", "o4")
+    ):
+        return "strong"
+    return "unspecified"
+
+
+def validate_distinct_model_pair(flash_scope: str, strong_scope: str) -> dict[str, Any]:
+    """Validate that two canonical model scopes represent two distinct known models."""
+    canon_flash = canonicalize_model_scope(flash_scope)
+    canon_strong = canonicalize_model_scope(strong_scope)
+    flash_map = parse_model_scope(canon_flash)
+    strong_map = parse_model_scope(canon_strong)
+    flash_model = flash_map.get("model", "")
+    strong_model = strong_map.get("model", "")
+    if not flash_model or not strong_model:
+        return {
+            "valid": False,
+            "reason": "missing_model_scope",
+            "flash_scope": canon_flash,
+            "strong_scope": canon_strong,
+            "flash_model": flash_model,
+            "strong_model": strong_model,
+            "same_provider": False,
+            "diffs": [],
+        }
+    if canon_flash == canon_strong:
+        return {
+            "valid": False,
+            "reason": "identical_model_scopes",
+            "flash_scope": canon_flash,
+            "strong_scope": canon_strong,
+            "flash_model": flash_model,
+            "strong_model": strong_model,
+            "same_provider": flash_map.get("provider", "") == strong_map.get("provider", ""),
+            "diffs": [],
+        }
+    diffs = diff_model_scopes(canon_flash, canon_strong)
+    return {
+        "valid": True,
+        "reason": "distinct_model_pair",
+        "flash_scope": canon_flash,
+        "strong_scope": canon_strong,
+        "flash_model": flash_model,
+        "strong_model": strong_model,
+        "flash_tier": infer_model_tier(flash_map),
+        "strong_tier": infer_model_tier(strong_map),
+        "same_provider": bool(
+            flash_map.get("provider")
+            and flash_map.get("provider") == strong_map.get("provider")
+        ),
+        "diffs": diffs,
+    }

@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import math
+import random
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from bench.worker_metrics import (
+    compute_ratio_of_totals_efficiency,
+    trial_verified_value,
+)
 from hl.attribution import FailureAttributor
 from hl.evaluation_applicability import (
     extract_condition_observation,
@@ -17,7 +23,16 @@ from hl.evaluation_applicability import (
     merge_condition_observations,
 )
 from hl.model_scope import safe_model_scope_name
-
+from hl.types import (
+    CandidatePromotionDecision,
+    NonInferiorityGateConfig,
+    PairedBootstrapInterval,
+    PriceRateCard,
+    PromotionClassification,
+    SuiteEfficiencyMetrics,
+    TokenWeightSchedule,
+    trial_is_infrastructure_failure,
+)
 
 FRONTIER_SCHEMA_VERSION = 1
 
@@ -213,6 +228,12 @@ def evaluate_change_manifest(
     trials: list[Any],
     frontier_before: dict[str, Any],
     summary_id: str,
+    baseline_trials: Sequence[Any] | None = None,
+    non_inferiority_gate: NonInferiorityGateConfig | None = None,
+    token_weights: (
+        TokenWeightSchedule | Mapping[str, Any] | tuple[float, float, float] | None
+    ) = None,
+    rate_card: PriceRateCard | Mapping[str, Any] | tuple[float, float, float] | None = None,
 ) -> dict[str, Any]:
     tasks_before = frontier_before.get("tasks") if isinstance(frontier_before, dict) else {}
     if not isinstance(tasks_before, dict):
@@ -424,6 +445,17 @@ def evaluate_change_manifest(
         result["updater_provenance"] = updater_provenance
     if harness_change_identity:
         result["harness_change_identity"] = harness_change_identity
+    if baseline_trials is not None:
+        promotion = evaluate_candidate_promotion(
+            baseline_trials=baseline_trials,
+            candidate_trials=trials,
+            gate=non_inferiority_gate,
+            token_weights=token_weights,
+            rate_card=rate_card,
+        )
+        result["efficiency_promotion"] = promotion.model_dump(mode="json")
+        if promotion.classification == PromotionClassification.REJECTED_QUALITY_REGRESSION:
+            result["rollback_recommended"] = True
     return result
 
 
@@ -547,3 +579,482 @@ def _safe_float(value: Any, *, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+def _extract_task_id(trial: Any) -> str:
+    if isinstance(trial, Mapping):
+        return str(trial.get("task_id") or "").strip()
+    return str(getattr(trial, "task_id", "") or "").strip()
+
+
+def _quantile_sorted(sorted_values: list[float], q: float) -> float:
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    pos = q * (len(sorted_values) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return sorted_values[lo]
+    frac = pos - lo
+    return sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac
+
+
+def _pair_scheduled_trials(
+    baseline_trials: Sequence[Any],
+    candidate_trials: Sequence[Any],
+    *,
+    exclude_finalized_infrastructure: bool = True,
+) -> tuple[list[tuple[str, Any, Any]], list[Any], list[Any], list[str]]:
+    base_sched = [
+        t for t in baseline_trials
+        if not (exclude_finalized_infrastructure and trial_is_infrastructure_failure(t))
+    ]
+    cand_sched = [
+        t for t in candidate_trials
+        if not (exclude_finalized_infrastructure and trial_is_infrastructure_failure(t))
+    ]
+    reasons: list[str] = []
+    base_by_task: dict[str, Any] = {}
+    for t in base_sched:
+        tid = _extract_task_id(t)
+        if not tid:
+            reasons.append("missing_task_id_in_baseline")
+            continue
+        if tid in base_by_task:
+            reasons.append(f"duplicate_baseline_task:{tid}")
+            continue
+        base_by_task[tid] = t
+
+    cand_by_task: dict[str, Any] = {}
+    for t in cand_sched:
+        tid = _extract_task_id(t)
+        if not tid:
+            reasons.append("missing_task_id_in_candidate")
+            continue
+        if tid in cand_by_task:
+            reasons.append(f"duplicate_candidate_task:{tid}")
+            continue
+        cand_by_task[tid] = t
+
+    missing_in_cand = sorted(set(base_by_task) - set(cand_by_task))
+    missing_in_base = sorted(set(cand_by_task) - set(base_by_task))
+    if missing_in_cand:
+        joined_cand = ','.join(missing_in_cand[:10])
+        reasons.append(f"missing_in_candidate:{joined_cand}")
+    if missing_in_base:
+        joined_base = ','.join(missing_in_base[:10])
+        reasons.append(f"missing_in_baseline:{joined_base}")
+
+    if reasons:
+        return [], base_sched, cand_sched, reasons
+
+    paired = [
+        (tid, base_by_task[tid], cand_by_task[tid])
+        for tid in sorted(base_by_task)
+    ]
+    return paired, base_sched, cand_sched, []
+
+
+def paired_task_bootstrap_ci(
+    baseline_trials: Sequence[Any],
+    candidate_trials: Sequence[Any],
+    *,
+    confidence_level: float = 0.95,
+    bootstrap_resamples: int = 2000,
+    seed: int = 0,
+    strict_verified_flag: bool = False,
+    exclude_finalized_infrastructure: bool = True,
+) -> PairedBootstrapInterval:
+    """Compute deterministic paired task-bootstrap CI for quality delta Q(h_1) - Q(h_0)."""
+    if not (0.0 < confidence_level < 1.0):
+        raise ValueError("confidence_level must be strictly between 0 and 1")
+    if bootstrap_resamples < 100:
+        raise ValueError("bootstrap_resamples must be >= 100")
+    paired, _, _, reasons = _pair_scheduled_trials(
+        baseline_trials,
+        candidate_trials,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+    if reasons or not paired:
+        detail = "; ".join(reasons or ["empty_paired_set"])
+        raise ValueError(f"Cannot compute paired task bootstrap CI: {detail}")
+
+    diffs = [
+        trial_verified_value(cand_t, strict_verified_flag=strict_verified_flag)
+        - trial_verified_value(base_t, strict_verified_flag=strict_verified_flag)
+        for _, base_t, cand_t in paired
+    ]
+    n = len(diffs)
+    point = sum(diffs) / n
+    if all(d == diffs[0] for d in diffs):
+        return PairedBootstrapInterval(
+            point_estimate=point,
+            ci_lower=point,
+            ci_upper=point,
+            confidence_level=confidence_level,
+            resamples=bootstrap_resamples,
+            seed=seed,
+            paired_tasks=n,
+        )
+
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(bootstrap_resamples):
+        sample_sum = 0.0
+        for _ in range(n):
+            sample_sum += diffs[rng.randrange(n)]
+        means.append(sample_sum / n)
+    means.sort()
+    alpha = 1.0 - confidence_level
+    ci_lower = _quantile_sorted(means, alpha / 2.0)
+    ci_upper = _quantile_sorted(means, 1.0 - alpha / 2.0)
+    return PairedBootstrapInterval(
+        point_estimate=point,
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
+        confidence_level=confidence_level,
+        resamples=bootstrap_resamples,
+        seed=seed,
+        paired_tasks=n,
+    )
+
+
+def _select_cost_and_efficiency(
+    baseline_metrics: SuiteEfficiencyMetrics,
+    candidate_metrics: SuiteEfficiencyMetrics,
+    requested_metric: str,
+) -> tuple[str | None, float | None, float | None, float | None, float | None, str]:
+    order = (
+        ("price_weighted_cost", "weighted_tokens", "exclusive_tokens")
+        if requested_metric == "auto"
+        else (requested_metric,)
+    )
+    last_reason = f"unsupported_cost_metric:{requested_metric}"
+    for choice in order:
+        if choice == "price_weighted_cost":
+            if (
+                baseline_metrics.price_weighted_cost is not None
+                and candidate_metrics.price_weighted_cost is not None
+                and baseline_metrics.price_weighted_cost > 0.0
+                and candidate_metrics.price_weighted_cost > 0.0
+            ):
+                return (
+                    "price_weighted_cost",
+                    baseline_metrics.price_weighted_cost,
+                    candidate_metrics.price_weighted_cost,
+                    baseline_metrics.eta_cost,
+                    candidate_metrics.eta_cost,
+                    "",
+                )
+            last_reason = (
+                f"price_weighted_cost_unavailable("
+                f"baseline={baseline_metrics.cost_accounting_status},"
+                f"candidate={candidate_metrics.cost_accounting_status})"
+            )
+        elif choice == "weighted_tokens":
+            if (
+                baseline_metrics.weighted_token_cost is not None
+                and candidate_metrics.weighted_token_cost is not None
+                and baseline_metrics.weighted_token_cost > 0.0
+                and candidate_metrics.weighted_token_cost > 0.0
+            ):
+                return (
+                    "weighted_tokens",
+                    baseline_metrics.weighted_token_cost,
+                    candidate_metrics.weighted_token_cost,
+                    baseline_metrics.eta_tau,
+                    candidate_metrics.eta_tau,
+                    "",
+                )
+            last_reason = (
+                f"weighted_tokens_unavailable("
+                f"baseline={baseline_metrics.tau_accounting_status},"
+                f"candidate={candidate_metrics.tau_accounting_status})"
+            )
+        elif choice == "exclusive_tokens":
+            base_ex = baseline_metrics.exact_exclusive_tokens
+            cand_ex = candidate_metrics.exact_exclusive_tokens
+            if (
+                base_ex is not None
+                and cand_ex is not None
+                and base_ex.get("total_tokens", 0) > 0
+                and cand_ex.get("total_tokens", 0) > 0
+            ):
+                b_tok = float(base_ex["total_tokens"])
+                c_tok = float(cand_ex["total_tokens"])
+                return (
+                    "exclusive_tokens",
+                    b_tok,
+                    c_tok,
+                    baseline_metrics.verified_value_total / b_tok,
+                    candidate_metrics.verified_value_total / c_tok,
+                    "",
+                )
+            last_reason = (
+                f"exclusive_tokens_unavailable("
+                f"baseline={baseline_metrics.cache_breakdown_status},"
+                f"candidate={candidate_metrics.cache_breakdown_status})"
+            )
+    return None, None, None, None, None, last_reason
+
+
+def evaluate_candidate_promotion(
+    baseline_trials: Sequence[Any],
+    candidate_trials: Sequence[Any],
+    *,
+    gate: NonInferiorityGateConfig | None = None,
+    epsilon: float | None = None,
+    token_weights: (
+        TokenWeightSchedule | Mapping[str, Any] | tuple[float, float, float] | None
+    ) = None,
+    rate_card: PriceRateCard | Mapping[str, Any] | tuple[float, float, float] | None = None,
+    confidence_level: float | None = None,
+    bootstrap_resamples: int | None = None,
+    seed: int | None = None,
+    cost_metric: str | None = None,
+    strict_verified_flag: bool = False,
+    exclude_finalized_infrastructure: bool = True,
+) -> CandidatePromotionDecision:
+    """Evaluate candidate promotion under Ratio-of-Totals efficiency and non-inferiority gate.
+
+    * Rejects survivor-bias candidates whose paired quality delta or paired
+      task-bootstrap CI lower bound violates ``Q(h_1) >= Q(h_0) - epsilon``.
+    * Classifies candidates with higher quality AND higher cost separately as
+      ``cost_quality_tradeoff`` rather than silent efficiency promotions.
+    * Promotes as ``promoted_efficiency`` only when non-inferiority holds and
+      the candidate achieves either lower cost with higher Ratio-of-Totals
+      efficiency, or better quality at non-higher cost.
+    """
+    cfg = gate.model_copy() if gate is not None else NonInferiorityGateConfig()
+    if epsilon is not None:
+        cfg = cfg.model_copy(update={"epsilon": epsilon})
+    if confidence_level is not None:
+        cfg = cfg.model_copy(update={"confidence_level": confidence_level})
+    if bootstrap_resamples is not None:
+        cfg = cfg.model_copy(update={"bootstrap_resamples": bootstrap_resamples})
+    if seed is not None:
+        cfg = cfg.model_copy(update={"seed": seed})
+    if cost_metric is not None:
+        cfg = cfg.model_copy(update={"cost_metric": cost_metric})
+
+    base_metrics = compute_ratio_of_totals_efficiency(
+        baseline_trials,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        strict_verified_flag=strict_verified_flag,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+    cand_metrics = compute_ratio_of_totals_efficiency(
+        candidate_trials,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        strict_verified_flag=strict_verified_flag,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+
+    paired, _, _, pair_reasons = _pair_scheduled_trials(
+        baseline_trials,
+        candidate_trials,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+    if pair_reasons or not paired:
+        return CandidatePromotionDecision(
+            promoted=False,
+            classification=PromotionClassification.INSUFFICIENT_EVIDENCE,
+            non_inferiority_passed=False,
+            epsilon=cfg.epsilon,
+            paired_tasks=0,
+            baseline_quality=base_metrics.suite_quality,
+            candidate_quality=cand_metrics.suite_quality,
+            quality_delta=cand_metrics.suite_quality - base_metrics.suite_quality,
+            baseline_metrics=base_metrics,
+            candidate_metrics=cand_metrics,
+            reasons=pair_reasons or ["no_scheduled_paired_tasks"],
+        )
+
+    ci = paired_task_bootstrap_ci(
+        baseline_trials,
+        candidate_trials,
+        confidence_level=cfg.confidence_level,
+        bootstrap_resamples=cfg.bootstrap_resamples,
+        seed=cfg.seed,
+        strict_verified_flag=strict_verified_flag,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+    quality_delta = ci.point_estimate
+    tol = 1e-12
+    non_inferiority_passed = (
+        quality_delta >= -cfg.epsilon - tol
+        and ci.ci_lower >= -cfg.epsilon - tol
+    )
+
+    metric_used, base_cost, cand_cost, base_eff, cand_eff, cost_err = _select_cost_and_efficiency(
+        base_metrics,
+        cand_metrics,
+        cfg.cost_metric,
+    )
+    cost_delta = (
+        (cand_cost - base_cost)
+        if (base_cost is not None and cand_cost is not None)
+        else None
+    )
+    eff_ratio = (
+        (cand_eff / base_eff)
+        if (base_eff is not None and cand_eff is not None and base_eff > 0.0)
+        else None
+    )
+
+    if not non_inferiority_passed:
+        reasons = [
+            f"non_inferiority_gate_failed:delta_q={quality_delta:.4f},ci_lower={ci.ci_lower:.4f},limit={-cfg.epsilon:.4f}"
+        ]
+        if cost_delta is not None and cost_delta < 0.0:
+            reasons.append("survivor_bias_guard:lower_cost_rejected_due_to_quality_drop")
+        return CandidatePromotionDecision(
+            promoted=False,
+            classification=PromotionClassification.REJECTED_QUALITY_REGRESSION,
+            non_inferiority_passed=False,
+            epsilon=cfg.epsilon,
+            cost_metric_used=metric_used,
+            paired_tasks=len(paired),
+            baseline_quality=base_metrics.suite_quality,
+            candidate_quality=cand_metrics.suite_quality,
+            quality_delta=quality_delta,
+            quality_bootstrap_ci=ci,
+            baseline_cost=base_cost,
+            candidate_cost=cand_cost,
+            cost_delta=cost_delta,
+            baseline_efficiency=base_eff,
+            candidate_efficiency=cand_eff,
+            efficiency_ratio=eff_ratio,
+            baseline_metrics=base_metrics,
+            candidate_metrics=cand_metrics,
+            reasons=reasons,
+        )
+
+    if metric_used is None or base_cost is None or cand_cost is None:
+        return CandidatePromotionDecision(
+            promoted=False,
+            classification=PromotionClassification.INSUFFICIENT_EVIDENCE,
+            non_inferiority_passed=True,
+            epsilon=cfg.epsilon,
+            cost_metric_used=None,
+            paired_tasks=len(paired),
+            baseline_quality=base_metrics.suite_quality,
+            candidate_quality=cand_metrics.suite_quality,
+            quality_delta=quality_delta,
+            quality_bootstrap_ci=ci,
+            baseline_metrics=base_metrics,
+            candidate_metrics=cand_metrics,
+            reasons=[cost_err or "cost_accounting_unavailable"],
+        )
+
+    assert cost_delta is not None
+    if cfg.min_tradeoff_quality_gain is not None:
+        significant_quality_gain = (
+            quality_delta >= cfg.min_tradeoff_quality_gain - tol
+            and ci.ci_lower >= -tol
+            and quality_delta > tol
+        )
+    else:
+        significant_quality_gain = (
+            ci.ci_lower > tol
+            or (quality_delta > cfg.epsilon + tol and ci.ci_lower >= -tol)
+        )
+
+    if (
+        cand_cost < base_cost - tol
+        and base_eff is not None
+        and cand_eff is not None
+        and cand_eff > base_eff + tol
+    ):
+        return CandidatePromotionDecision(
+            promoted=True,
+            classification=PromotionClassification.PROMOTED_EFFICIENCY,
+            non_inferiority_passed=True,
+            epsilon=cfg.epsilon,
+            cost_metric_used=metric_used,
+            paired_tasks=len(paired),
+            baseline_quality=base_metrics.suite_quality,
+            candidate_quality=cand_metrics.suite_quality,
+            quality_delta=quality_delta,
+            quality_bootstrap_ci=ci,
+            baseline_cost=base_cost,
+            candidate_cost=cand_cost,
+            cost_delta=cost_delta,
+            baseline_efficiency=base_eff,
+            candidate_efficiency=cand_eff,
+            efficiency_ratio=eff_ratio,
+            baseline_metrics=base_metrics,
+            candidate_metrics=cand_metrics,
+            reasons=["lower_cost_within_non_inferiority_gate"],
+        )
+
+    if cand_cost <= base_cost + tol and quality_delta > tol and ci.ci_lower >= -tol:
+        return CandidatePromotionDecision(
+            promoted=True,
+            classification=PromotionClassification.PROMOTED_EFFICIENCY,
+            non_inferiority_passed=True,
+            epsilon=cfg.epsilon,
+            cost_metric_used=metric_used,
+            paired_tasks=len(paired),
+            baseline_quality=base_metrics.suite_quality,
+            candidate_quality=cand_metrics.suite_quality,
+            quality_delta=quality_delta,
+            quality_bootstrap_ci=ci,
+            baseline_cost=base_cost,
+            candidate_cost=cand_cost,
+            cost_delta=cost_delta,
+            baseline_efficiency=base_eff,
+            candidate_efficiency=cand_eff,
+            efficiency_ratio=eff_ratio,
+            baseline_metrics=base_metrics,
+            candidate_metrics=cand_metrics,
+            reasons=["higher_quality_at_non_higher_cost"],
+        )
+
+    if cand_cost > base_cost + tol and significant_quality_gain:
+        return CandidatePromotionDecision(
+            promoted=False,
+            classification=PromotionClassification.COST_QUALITY_TRADEOFF,
+            non_inferiority_passed=True,
+            epsilon=cfg.epsilon,
+            cost_metric_used=metric_used,
+            paired_tasks=len(paired),
+            baseline_quality=base_metrics.suite_quality,
+            candidate_quality=cand_metrics.suite_quality,
+            quality_delta=quality_delta,
+            quality_bootstrap_ci=ci,
+            baseline_cost=base_cost,
+            candidate_cost=cand_cost,
+            cost_delta=cost_delta,
+            baseline_efficiency=base_eff,
+            candidate_efficiency=cand_eff,
+            efficiency_ratio=eff_ratio,
+            baseline_metrics=base_metrics,
+            candidate_metrics=cand_metrics,
+            reasons=["higher_quality_with_higher_cost_requires_explicit_tradeoff_review"],
+        )
+
+    return CandidatePromotionDecision(
+        promoted=False,
+        classification=PromotionClassification.REJECTED_COST_INFLATION,
+        non_inferiority_passed=True,
+        epsilon=cfg.epsilon,
+        cost_metric_used=metric_used,
+        paired_tasks=len(paired),
+        baseline_quality=base_metrics.suite_quality,
+        candidate_quality=cand_metrics.suite_quality,
+        quality_delta=quality_delta,
+        quality_bootstrap_ci=ci,
+        baseline_cost=base_cost,
+        candidate_cost=cand_cost,
+        cost_delta=cost_delta,
+        baseline_efficiency=base_eff,
+        candidate_efficiency=cand_eff,
+        efficiency_ratio=eff_ratio,
+        baseline_metrics=base_metrics,
+        candidate_metrics=cand_metrics,
+        reasons=["no_efficiency_gain_under_non_inferiority_gate"],
+    )
