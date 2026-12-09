@@ -2,10 +2,10 @@
 
 Worker turn/tool counters remain direct observations separate from provider
 usage/API calls. Suite-level efficiency computes W / sum(c_k) across all
-scheduled non-infrastructure runs so failed, timed-out, and 0-score runs
-contribute 0 to W and 100% of their consumed resources to the denominator.
-Missing cache-read breakdowns or unconfigured rate schedules remain None
-rather than fabricated zeros or estimated prices.
+scheduled non-infrastructure runs so failed, timed-out, unverified, and
+0-score runs contribute 0 to W and 100% of their consumed resources to the
+denominator. Missing cache-read breakdowns or unconfigured rate schedules
+remain None rather than fabricated zeros or estimated prices.
 """
 from __future__ import annotations
 
@@ -19,18 +19,6 @@ from hl.types import (
     SuiteEfficiencyMetrics,
     TokenWeightSchedule,
     trial_is_infrastructure_failure,
-)
-
-_ZERO_VALUE_STATUSES = frozenset(
-    {
-        "failed",
-        "timeout",
-        "error",
-        "cancelled",
-        "skipped",
-        "unverified",
-        "running",
-    }
 )
 
 
@@ -58,9 +46,7 @@ def harbor_worker_metrics(trial: dict[str, Any]) -> dict[str, Any]:
     observation = metadata.get("worker_metrics_observation")
     native = isinstance(observation, dict) and observation.get("schema") == "worker_metrics_v1"
     status = observation.get("status") if isinstance(observation, dict) and native else "legacy"
-    if count is None:
-        status = "unknown"
-    elif status not in {"complete", "partial", "legacy"}:
+    if count is None or status not in {"complete", "partial", "legacy"}:
         status = "unknown"
     return worker_metrics_metadata(count, status, "worker_metrics_v1" if native else "legacy")
 
@@ -112,18 +98,19 @@ def coerce_price_rate_card(
 def trial_verified_value(
     trial: Any,
     *,
-    strict_verified_flag: bool = False,
+    strict_verified_flag: bool = True,
 ) -> float:
     """Return verified passing value contributed to numerator W.
 
-    Failed, timed-out, errored, cancelled, unverified, and 0-score runs
-    always contribute 0.0 to W.
+    Uses an explicit ``status == "passed"`` allowlist and requires
+    ``verified is True`` by default so unverified or non-passed runs always
+    contribute 0.0 to W.
     """
     raw_status = _get_field(trial, "status", "")
     status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
-    if not status or status in _ZERO_VALUE_STATUSES:
+    if status != "passed":
         return 0.0
-    if strict_verified_flag and not bool(_get_field(trial, "verified", False)):
+    if strict_verified_flag and _get_field(trial, "verified", False) is not True:
         return 0.0
     raw_score = _get_field(trial, "score", 0.0)
     if isinstance(raw_score, bool):
@@ -142,9 +129,13 @@ def extract_trial_exclusive_usage(
 ) -> tuple[dict[str, int] | None, dict[str, int], str]:
     """Extract (exclusive_usage_or_none, raw_observed_counts, status_reason).
 
-    Requires verified exclusive uncached-input / cached-input / output counts.
-    Legacy inclusive ``input`` records or records missing cache-read breakdowns
-    return ``None`` for exclusive usage while preserving raw observed counts.
+    Enforces a strict allowlist on ``token_usage_observation``:
+    * ``input`` / ``cache`` counts are accepted as exclusive ONLY when
+      ``token_usage_observation`` is a mapping with ``schema == USAGE_SCHEMA``
+      and ``status == "complete"`` (otherwise ``input`` may be legacy inclusive).
+    * When ``token_usage_observation`` is present with any other schema or
+      non-complete status, extraction fails closed even if ``uncached_input``
+      is present.
     """
     raw_usage = _get_field(trial, "token_usage")
     if not isinstance(raw_usage, Mapping):
@@ -155,33 +146,6 @@ def extract_trial_exclusive_usage(
         valid = _valid_nonnegative_int(val)
         if valid is not None:
             raw_observed[str(key)] = valid
-
-    metadata = _get_field(trial, "metadata")
-    obs = metadata.get("token_usage_observation") if isinstance(metadata, Mapping) else None
-    if isinstance(obs, Mapping):
-        obs_schema = str(obs.get("schema") or "")
-        obs_status = str(obs.get("status") or "")
-        if obs_schema and obs_schema != USAGE_SCHEMA:
-            return None, raw_observed, "legacy_or_mixed_schema"
-        if obs_status in {"invalid", "incomplete", "legacy_or_mixed"}:
-            reason = (
-                "legacy_or_mixed_schema"
-                if obs_status == "legacy_or_mixed"
-                else "missing_cache_breakdown"
-            )
-            return None, raw_observed, reason
-
-    uncached = (
-        _valid_nonnegative_int(raw_usage.get("uncached_input"))
-        if "uncached_input" in raw_usage
-        else _valid_nonnegative_int(raw_usage.get("input"))
-    )
-    cached = (
-        _valid_nonnegative_int(raw_usage.get("cached_input"))
-        if "cached_input" in raw_usage
-        else _valid_nonnegative_int(raw_usage.get("cache"))
-    )
-    output = _valid_nonnegative_int(raw_usage.get("output"))
 
     # Reject conflicting aliases if both forms were supplied.
     if (
@@ -196,6 +160,45 @@ def extract_trial_exclusive_usage(
         and raw_usage.get("cached_input") != raw_usage.get("cache")
     ):
         return None, raw_observed, "conflicting_cache_usage"
+
+    metadata = _get_field(trial, "metadata")
+    has_obs = isinstance(metadata, Mapping) and "token_usage_observation" in metadata
+    obs = metadata.get("token_usage_observation") if has_obs else None
+    obs_v1_complete = (
+        isinstance(obs, Mapping)
+        and obs.get("schema") == USAGE_SCHEMA
+        and obs.get("status") == "complete"
+        and not obs.get("unknown_fields")
+    )
+
+    if has_obs and not obs_v1_complete:
+        if not isinstance(obs, Mapping):
+            return None, raw_observed, "legacy_or_mixed_schema"
+        obs_schema = obs.get("schema")
+        obs_status = obs.get("status")
+        if obs_schema != USAGE_SCHEMA or obs_status == "legacy_or_mixed":
+            return None, raw_observed, "legacy_or_mixed_schema"
+        return None, raw_observed, "missing_cache_breakdown"
+
+    has_explicit_exclusive = (
+        "uncached_input" in raw_usage and "cached_input" in raw_usage
+    )
+    if not obs_v1_complete and not has_explicit_exclusive:
+        if "input" in raw_usage or "cache" in raw_usage:
+            return None, raw_observed, "legacy_or_mixed_schema"
+        return None, raw_observed, "missing_cache_breakdown"
+
+    uncached = (
+        _valid_nonnegative_int(raw_usage.get("uncached_input"))
+        if "uncached_input" in raw_usage
+        else _valid_nonnegative_int(raw_usage.get("input"))
+    )
+    cached = (
+        _valid_nonnegative_int(raw_usage.get("cached_input"))
+        if "cached_input" in raw_usage
+        else _valid_nonnegative_int(raw_usage.get("cache"))
+    )
+    output = _valid_nonnegative_int(raw_usage.get("output"))
 
     if uncached is None or cached is None or output is None:
         return None, raw_observed, "missing_cache_breakdown"
@@ -218,7 +221,7 @@ def compute_ratio_of_totals_efficiency(
         TokenWeightSchedule | Mapping[str, Any] | tuple[float, float, float] | None
     ) = None,
     rate_card: PriceRateCard | Mapping[str, Any] | tuple[float, float, float] | None = None,
-    strict_verified_flag: bool = False,
+    strict_verified_flag: bool = True,
     exclude_finalized_infrastructure: bool = True,
 ) -> SuiteEfficiencyMetrics:
     """Compute Ratio-of-Totals efficiency W / sum(c_k) across all scheduled runs.

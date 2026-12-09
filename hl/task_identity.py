@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import posixpath
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-import posixpath
 from typing import Any
 
 
@@ -76,7 +76,7 @@ class DatasetTaskResolver:
         dataset_path: str | Path | None,
         *,
         known_task_ids: Iterable[str] | None = None,
-    ) -> "DatasetTaskResolver":
+    ) -> DatasetTaskResolver:
         canonical_ids: set[str] = set()
         by_bare_dataset: dict[str, set[str]] = {}
         by_bare_known: dict[str, set[str]] = {}
@@ -313,14 +313,19 @@ def resolve_trial_task_identity(
     trial: Any,
     resolver: DatasetTaskResolver,
 ) -> ResolvedTaskIdentity:
-    """Resolve a TrialResult's authoritative task identity using the unified resolver."""
-    raw_task_id = str(getattr(trial, "task_id", "") or "").strip()
-    metadata = getattr(trial, "metadata", {}) or {}
-    harbor_task_id = metadata.get("harbor_task_id") if isinstance(metadata, dict) else None
+    """Resolve a TrialResult or trial mapping's authoritative task identity."""
+    if isinstance(trial, Mapping):
+        raw_task_id = str(trial.get("task_id") or "").strip()
+        raw_meta = trial.get("metadata")
+    else:
+        raw_task_id = str(getattr(trial, "task_id", "") or "").strip()
+        raw_meta = getattr(trial, "metadata", None)
+    metadata = raw_meta if isinstance(raw_meta, Mapping) else {}
+    harbor_task_id = metadata.get("harbor_task_id")
 
     structured_path = ""
     structured_name = ""
-    if isinstance(harbor_task_id, dict):
+    if isinstance(harbor_task_id, Mapping):
         structured_path = str(harbor_task_id.get("path") or "").strip()
         structured_name = str(harbor_task_id.get("name") or "").strip()
     elif isinstance(harbor_task_id, str) and harbor_task_id.strip():
@@ -383,3 +388,77 @@ def resolve_trial_task_identity(
         return raw_resolved
 
     return resolver.resolve(raw_task_id)
+
+def resolve_arms_scheduled_tasks(
+    arms: Sequence[Sequence[Any]],
+    *,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
+) -> tuple[list[dict[str, Any]], list[list[str]]]:
+    """Resolve canonical task->trial maps and per-arm errors across multiple trial arms.
+
+    Fails closed on ``missing``, ``ambiguous``, ``contradictory``, or duplicate
+    canonical task identities, and cross-checks bare task names against all
+    dataset-qualified task identities present across the compared arms.
+    """
+    base_resolver = task_resolver or DatasetTaskResolver.from_dataset_path(dataset_path)
+    first_pass: list[list[tuple[Any, ResolvedTaskIdentity]]] = []
+    qualified_ids: set[str] = set()
+
+    for arm in arms:
+        arm_entries: list[tuple[Any, ResolvedTaskIdentity]] = []
+        for trial in arm:
+            ident = resolve_trial_task_identity(trial, base_resolver)
+            if ident.status == "resolved" and ident.canonical_id and "/" in ident.canonical_id:
+                qualified_ids.add(ident.canonical_id)
+            arm_entries.append((trial, ident))
+        first_pass.append(arm_entries)
+
+    cross_resolver = (
+        DatasetTaskResolver.from_dataset_path(
+            dataset_path,
+            known_task_ids=sorted(qualified_ids),
+        )
+        if (task_resolver is None and qualified_ids)
+        else None
+    )
+
+    arm_maps: list[dict[str, Any]] = []
+    arm_errors: list[list[str]] = []
+    for arm_entries in first_pass:
+        by_canonical: dict[str, Any] = {}
+        errors: list[str] = []
+        for trial, ident in arm_entries:
+            if (
+                cross_resolver is not None
+                and ident.status == "resolved"
+                and ident.canonical_id
+                and "/" not in ident.canonical_id
+                and not ident.in_dataset
+            ):
+                rechecked = cross_resolver.resolve(ident.canonical_id)
+                if rechecked.status != "resolved":
+                    ident = rechecked
+
+            if ident.status == "ambiguous":
+                errors.append(f"ambiguous_task_identity:{ident.raw}")
+                continue
+            if ident.status == "contradictory":
+                errors.append(f"contradictory_task_identity:{ident.raw}")
+                continue
+            if ident.status == "missing" or not ident.canonical_id:
+                errors.append("missing_task_identity")
+                continue
+            if ident.status != "resolved":
+                errors.append(f"unresolved_task_identity:{ident.raw}")
+                continue
+
+            canon = ident.canonical_id
+            if canon in by_canonical:
+                errors.append(f"duplicate_task_identity:{canon}")
+                continue
+            by_canonical[canon] = trial
+        arm_maps.append(by_canonical)
+        arm_errors.append(errors)
+
+    return arm_maps, arm_errors

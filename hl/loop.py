@@ -46,7 +46,7 @@ from hl.goals import (
 )
 from hl.memory import FileSystemMemory
 from hl.model_scope import model_config_from_trial, model_scope_from_trial
-from hl.regression_split import partition_holdout_tasks
+from hl.regression_split import is_holdout_task, partition_holdout_tasks
 from hl.system import HeuristicSystem
 from hl.types import (
     CandidatePromotionDecision,
@@ -1148,6 +1148,15 @@ def audit_worker_request_preflight(
     )
 
 
+def _validate_diagnostic_slice_size(diagnostic_slice_size: int | None) -> None:
+    if diagnostic_slice_size is None:
+        return
+    if isinstance(diagnostic_slice_size, bool) or not isinstance(diagnostic_slice_size, int):
+        raise TypeError("diagnostic_slice_size must be an integer or None")
+    if diagnostic_slice_size < 0:
+        raise ValueError("diagnostic_slice_size must be >= 0")
+
+
 def select_disjoint_diagnostic_slice(
     task_ids: Sequence[str],
     *,
@@ -1156,15 +1165,18 @@ def select_disjoint_diagnostic_slice(
     diagnostic_slice_size: int | None = None,
 ) -> tuple[list[str], list[str]]:
     """Partition ``task_ids`` into a small held-in diagnostic slice and a disjoint held-out set."""
+    _validate_diagnostic_slice_size(diagnostic_slice_size)
     held_in, held_out = partition_holdout_tasks(
         list(task_ids),
         fraction=holdout_fraction,
         seed=holdout_seed,
     )
-    if diagnostic_slice_size is not None and diagnostic_slice_size > 0:
-        diag_slice = list(islice(held_in, diagnostic_slice_size))
-    else:
+    if diagnostic_slice_size is None:
         diag_slice = list(held_in)
+    elif diagnostic_slice_size == 0:
+        diag_slice = []
+    else:
+        diag_slice = list(islice(held_in, diagnostic_slice_size))
     return diag_slice, held_out
 
 
@@ -1280,6 +1292,7 @@ def run_two_speed_validation_funnel(
     3. Run small diagnostic-slice gate; short-circuit before Harbor holdout on failure.
     4. Run disjoint held-out Harbor evaluation.
     """
+    _validate_diagnostic_slice_size(diagnostic_slice_size)
     if diagnostic_slice_tasks is not None and held_out_tasks is not None:
         diag_list = list(diagnostic_slice_tasks)
         holdout_list = list(held_out_tasks)
@@ -1299,7 +1312,22 @@ def run_two_speed_validation_funnel(
         holdout_list = list(held_out_tasks or [])
 
     overlap = sorted(set(diag_list) & set(holdout_list))
-    if overlap:
+    holdout_contaminated = (
+        sorted(
+            t for t in set(diag_list)
+            if is_holdout_task(t, fraction=holdout_fraction, seed=holdout_seed)
+        )
+        if holdout_fraction > 0
+        else []
+    )
+    if overlap or holdout_contaminated:
+        disjoint_reasons: list[str] = []
+        if overlap:
+            disjoint_reasons.append("diagnostic_slice_overlaps_holdout:" + ",".join(overlap))
+        if holdout_contaminated:
+            disjoint_reasons.append(
+                "diagnostic_slice_contains_holdout_task:" + ",".join(holdout_contaminated)
+            )
         return TwoSpeedFunnelResult(
             promoted=False,
             stopped_at_stage="disjointness_check",
@@ -1308,7 +1336,7 @@ def run_two_speed_validation_funnel(
             held_out_tasks=holdout_list,
             diagnostic_slice_ran=False,
             held_out_ran=False,
-            reasons=["diagnostic_slice_overlaps_holdout:" + ",".join(overlap)],
+            reasons=disjoint_reasons,
         )
 
     preflight = audit_worker_request_preflight(**dict(preflight_kwargs or {}))

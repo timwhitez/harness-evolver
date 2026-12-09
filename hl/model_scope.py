@@ -209,13 +209,17 @@ def infer_model_tier(config_or_scope: Mapping[str, Any] | str | None) -> str:
 
 
 def validate_distinct_model_pair(flash_scope: str, strong_scope: str) -> dict[str, Any]:
-    """Validate that two canonical model scopes represent two distinct known models."""
+    """Validate that two canonical model scopes represent two distinct non-inverted models."""
     canon_flash = canonicalize_model_scope(flash_scope)
     canon_strong = canonicalize_model_scope(strong_scope)
     flash_map = parse_model_scope(canon_flash)
     strong_map = parse_model_scope(canon_strong)
-    flash_model = flash_map.get("model", "")
-    strong_model = strong_map.get("model", "")
+    flash_model = flash_map.get("model", "").strip()
+    strong_model = strong_map.get("model", "").strip()
+    same_provider = bool(
+        flash_map.get("provider")
+        and flash_map.get("provider") == strong_map.get("provider")
+    )
     if not flash_model or not strong_model:
         return {
             "valid": False,
@@ -235,10 +239,36 @@ def validate_distinct_model_pair(flash_scope: str, strong_scope: str) -> dict[st
             "strong_scope": canon_strong,
             "flash_model": flash_model,
             "strong_model": strong_model,
-            "same_provider": flash_map.get("provider", "") == strong_map.get("provider", ""),
+            "same_provider": same_provider,
             "diffs": [],
         }
     diffs = diff_model_scopes(canon_flash, canon_strong)
+    if flash_model.lower() == strong_model.lower():
+        return {
+            "valid": False,
+            "reason": "identical_model_identifier",
+            "flash_scope": canon_flash,
+            "strong_scope": canon_strong,
+            "flash_model": flash_model,
+            "strong_model": strong_model,
+            "same_provider": same_provider,
+            "diffs": diffs,
+        }
+    flash_tier = infer_model_tier(flash_map)
+    strong_tier = infer_model_tier(strong_map)
+    if flash_tier == "strong" and strong_tier == "flash":
+        return {
+            "valid": False,
+            "reason": "inverted_model_tier_order",
+            "flash_scope": canon_flash,
+            "strong_scope": canon_strong,
+            "flash_model": flash_model,
+            "strong_model": strong_model,
+            "flash_tier": flash_tier,
+            "strong_tier": strong_tier,
+            "same_provider": same_provider,
+            "diffs": diffs,
+        }
     return {
         "valid": True,
         "reason": "distinct_model_pair",
@@ -246,11 +276,8 @@ def validate_distinct_model_pair(flash_scope: str, strong_scope: str) -> dict[st
         "strong_scope": canon_strong,
         "flash_model": flash_model,
         "strong_model": strong_model,
-        "flash_tier": infer_model_tier(flash_map),
-        "strong_tier": infer_model_tier(strong_map),
-        "same_provider": bool(
-            flash_map.get("provider")
-            and flash_map.get("provider") == strong_map.get("provider")
-        ),
+        "flash_tier": flash_tier,
+        "strong_tier": strong_tier,
+        "same_provider": same_provider,
         "diffs": diffs,
     }

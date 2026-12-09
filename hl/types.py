@@ -10,6 +10,7 @@ pre-registered non-inferiority promotion decisions, and cross-model transfer tag
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any
 
@@ -37,11 +38,17 @@ _INFRA_ATTRIBUTION_POLICY = "phase_owned_evidence_v2"
 
 def trial_is_infrastructure_failure(trial: Any) -> bool:
     """Return only PR #39's finalized, provenance-checked exclusion decision."""
+    if isinstance(trial, Mapping):
+        verified = trial.get("verified", False)
+        raw_metadata = trial.get("metadata")
+    else:
+        verified = getattr(trial, "verified", False)
+        raw_metadata = getattr(trial, "metadata", None)
 
-    if bool(getattr(trial, "verified", False)):
+    if bool(verified):
         return False
 
-    metadata = getattr(trial, "metadata", {}) or {}
+    metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
     return (
         metadata.get("infra_attribution_finalized") is True
         and metadata.get("infra_attribution_policy") == _INFRA_ATTRIBUTION_POLICY

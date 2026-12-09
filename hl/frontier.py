@@ -23,6 +23,7 @@ from hl.evaluation_applicability import (
     merge_condition_observations,
 )
 from hl.model_scope import safe_model_scope_name
+from hl.task_identity import DatasetTaskResolver, resolve_arms_scheduled_tasks
 from hl.types import (
     CandidatePromotionDecision,
     NonInferiorityGateConfig,
@@ -234,6 +235,9 @@ def evaluate_change_manifest(
         TokenWeightSchedule | Mapping[str, Any] | tuple[float, float, float] | None
     ) = None,
     rate_card: PriceRateCard | Mapping[str, Any] | tuple[float, float, float] | None = None,
+    strict_verified_flag: bool = True,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
 ) -> dict[str, Any]:
     tasks_before = frontier_before.get("tasks") if isinstance(frontier_before, dict) else {}
     if not isinstance(tasks_before, dict):
@@ -452,6 +456,9 @@ def evaluate_change_manifest(
             gate=non_inferiority_gate,
             token_weights=token_weights,
             rate_card=rate_card,
+            strict_verified_flag=strict_verified_flag,
+            dataset_path=dataset_path,
+            task_resolver=task_resolver,
         )
         result["efficiency_promotion"] = promotion.model_dump(mode="json")
         if promotion.classification == PromotionClassification.REJECTED_QUALITY_REGRESSION:
@@ -580,12 +587,6 @@ def _safe_float(value: Any, *, default: float = 0.0) -> float:
     except (TypeError, ValueError):
         return default
 
-def _extract_task_id(trial: Any) -> str:
-    if isinstance(trial, Mapping):
-        return str(trial.get("task_id") or "").strip()
-    return str(getattr(trial, "task_id", "") or "").strip()
-
-
 def _quantile_sorted(sorted_values: list[float], q: float) -> float:
     if not sorted_values:
         return 0.0
@@ -605,6 +606,8 @@ def _pair_scheduled_trials(
     candidate_trials: Sequence[Any],
     *,
     exclude_finalized_infrastructure: bool = True,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
 ) -> tuple[list[tuple[str, Any, Any]], list[Any], list[Any], list[str]]:
     base_sched = [
         t for t in baseline_trials
@@ -614,29 +617,16 @@ def _pair_scheduled_trials(
         t for t in candidate_trials
         if not (exclude_finalized_infrastructure and trial_is_infrastructure_failure(t))
     ]
-    reasons: list[str] = []
-    base_by_task: dict[str, Any] = {}
-    for t in base_sched:
-        tid = _extract_task_id(t)
-        if not tid:
-            reasons.append("missing_task_id_in_baseline")
-            continue
-        if tid in base_by_task:
-            reasons.append(f"duplicate_baseline_task:{tid}")
-            continue
-        base_by_task[tid] = t
-
-    cand_by_task: dict[str, Any] = {}
-    for t in cand_sched:
-        tid = _extract_task_id(t)
-        if not tid:
-            reasons.append("missing_task_id_in_candidate")
-            continue
-        if tid in cand_by_task:
-            reasons.append(f"duplicate_candidate_task:{tid}")
-            continue
-        cand_by_task[tid] = t
-
+    arm_maps, arm_errors = resolve_arms_scheduled_tasks(
+        [base_sched, cand_sched],
+        dataset_path=dataset_path,
+        task_resolver=task_resolver,
+    )
+    base_by_task, cand_by_task = arm_maps[0], arm_maps[1]
+    reasons: list[str] = [
+        *[f"baseline_{err}" for err in arm_errors[0]],
+        *[f"candidate_{err}" for err in arm_errors[1]],
+    ]
     missing_in_cand = sorted(set(base_by_task) - set(cand_by_task))
     missing_in_base = sorted(set(cand_by_task) - set(base_by_task))
     if missing_in_cand:
@@ -663,8 +653,10 @@ def paired_task_bootstrap_ci(
     confidence_level: float = 0.95,
     bootstrap_resamples: int = 2000,
     seed: int = 0,
-    strict_verified_flag: bool = False,
+    strict_verified_flag: bool = True,
     exclude_finalized_infrastructure: bool = True,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
 ) -> PairedBootstrapInterval:
     """Compute deterministic paired task-bootstrap CI for quality delta Q(h_1) - Q(h_0)."""
     if not (0.0 < confidence_level < 1.0):
@@ -675,6 +667,8 @@ def paired_task_bootstrap_ci(
         baseline_trials,
         candidate_trials,
         exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+        dataset_path=dataset_path,
+        task_resolver=task_resolver,
     )
     if reasons or not paired:
         detail = "; ".join(reasons or ["empty_paired_set"])
@@ -813,8 +807,10 @@ def evaluate_candidate_promotion(
     bootstrap_resamples: int | None = None,
     seed: int | None = None,
     cost_metric: str | None = None,
-    strict_verified_flag: bool = False,
+    strict_verified_flag: bool = True,
     exclude_finalized_infrastructure: bool = True,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
 ) -> CandidatePromotionDecision:
     """Evaluate candidate promotion under Ratio-of-Totals efficiency and non-inferiority gate.
 
@@ -857,6 +853,8 @@ def evaluate_candidate_promotion(
         baseline_trials,
         candidate_trials,
         exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+        dataset_path=dataset_path,
+        task_resolver=task_resolver,
     )
     if pair_reasons or not paired:
         return CandidatePromotionDecision(
@@ -881,6 +879,8 @@ def evaluate_candidate_promotion(
         seed=cfg.seed,
         strict_verified_flag=strict_verified_flag,
         exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+        dataset_path=dataset_path,
+        task_resolver=task_resolver,
     )
     quality_delta = ci.point_estimate
     tol = 1e-12

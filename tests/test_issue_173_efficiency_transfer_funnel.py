@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,8 @@ import pytest
 from bench.usage import USAGE_SCHEMA
 from bench.worker_metrics import (
     compute_ratio_of_totals_efficiency,
+    extract_trial_exclusive_usage,
+    trial_verified_value,
 )
 from harness.context.trajectory_pack import (
     TrajectoryPack,
@@ -48,7 +52,7 @@ from hl.model_scope import (
     model_scope_from_config,
     validate_distinct_model_pair,
 )
-from hl.regression_split import partition_holdout_tasks
+from hl.regression_split import is_holdout_task, partition_holdout_tasks
 from hl.types import (
     CrossModelTransferTag,
     NonInferiorityGateConfig,
@@ -59,6 +63,7 @@ from hl.types import (
     TokenWeightSchedule,
     TrialResult,
     TrialStatus,
+    trial_is_infrastructure_failure,
 )
 from tests.infra_fixtures import finalized_infra_metadata
 
@@ -1058,3 +1063,379 @@ class TestTwoSpeedFunnelAndArchivedReplay:
         assert task_mut_res.passed is False
         assert task_mut_res.prefix_byte_stable is False
         assert "unstable_initial_task_prefix_bytes_at_turn_1" in task_mut_res.reasons
+
+
+# ============================================================================
+# 4. PR #174 Verifier Regression Suite (Items 1 through 7)
+# ============================================================================
+
+
+class TestPR174VerificationRegressions:
+    def test_p1_strict_token_usage_observation_allowlist_blocks_legacy_inclusive_double_counting(
+        self,
+    ):
+        # 1a) Missing token_usage_observation with input/cache must fail closed as legacy.
+        no_obs_trial = TrialResult(
+            trial_id="t1__no_obs",
+            task_id="t1",
+            task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+            task_difficulty=TaskDifficulty.EASY,
+            status=TrialStatus.PASSED,
+            score=1.0,
+            verified=True,
+            token_usage={"input": 2000, "cache": 1500, "output": 300},
+            metadata={},
+        )
+        excl, raw_obs, reason = extract_trial_exclusive_usage(no_obs_trial)
+        assert excl is None
+        assert reason == "legacy_or_mixed_schema"
+        assert raw_obs == {"input": 2000, "cache": 1500, "output": 300}
+
+        metrics_no_obs = compute_ratio_of_totals_efficiency(
+            [no_obs_trial],
+            token_weights=(1.0, 0.1, 4.0),
+            rate_card=(2.0, 0.2, 8.0),
+        )
+        assert metrics_no_obs.cache_breakdown_complete is False
+        assert metrics_no_obs.weighted_token_cost is None
+        assert metrics_no_obs.price_weighted_cost is None
+        assert metrics_no_obs.raw_observed_tokens == {
+            "input": 2000,
+            "cache": 1500,
+            "output": 300,
+        }
+
+        # 1b) Empty schema or non-complete status must fail closed, even with uncached_input.
+        for bad_obs, expected_reason in [
+            ({"schema": "", "status": "complete"}, "legacy_or_mixed_schema"),
+            ({"schema": USAGE_SCHEMA, "status": "unknown"}, "missing_cache_breakdown"),
+            ({"schema": "legacy", "status": "complete"}, "legacy_or_mixed_schema"),
+            ({"schema": USAGE_SCHEMA, "status": "incomplete"}, "missing_cache_breakdown"),
+        ]:
+            bad_trial = {
+                "task_id": "t1",
+                "status": "passed",
+                "score": 1.0,
+                "verified": True,
+                "token_usage": {
+                    "uncached_input": 500,
+                    "cached_input": 1500,
+                    "output": 300,
+                },
+                "metadata": {"token_usage_observation": bad_obs},
+            }
+            ex, _, rsn = extract_trial_exclusive_usage(bad_trial)
+            assert ex is None
+            assert rsn == expected_reason
+
+    def test_p1_unverified_passed_and_non_passed_statuses_contribute_zero_verified_value(
+        self,
+    ):
+        # TrialResult.verified defaults to False; unverified PASSED must contribute 0.0.
+        unverified_passed = TrialResult(
+            trial_id="t-unver-pass",
+            task_id="t-1",
+            task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+            task_difficulty=TaskDifficulty.MEDIUM,
+            status=TrialStatus.PASSED,
+            score=1.0,
+            token_usage={"input": 100, "cache": 200, "output": 50},
+            metadata={
+                "token_usage_observation": {
+                    "schema": USAGE_SCHEMA,
+                    "status": "complete",
+                }
+            },
+        )
+        assert unverified_passed.verified is False
+        assert trial_verified_value(unverified_passed) == 0.0
+
+        completed_dict = {
+            "task_id": "t-2",
+            "status": "completed",
+            "score": 1.0,
+            "verified": False,
+            "token_usage": {"input": 100, "cache": 200, "output": 50},
+            "metadata": {
+                "token_usage_observation": {
+                    "schema": USAGE_SCHEMA,
+                    "status": "complete",
+                }
+            },
+        }
+        completed_verified_dict = {**completed_dict, "task_id": "t-3", "verified": True}
+        assert trial_verified_value(completed_dict) == 0.0
+        assert trial_verified_value(completed_verified_dict) == 0.0
+
+        suite = compute_ratio_of_totals_efficiency(
+            [unverified_passed, completed_dict, completed_verified_dict],
+            rate_card=(1.0, 0.1, 2.0),
+        )
+        assert suite.verified_value_total == 0.0
+        assert suite.zero_value_scheduled_runs == 3
+        assert suite.exact_exclusive_tokens["total_tokens"] == 1050
+
+        # Candidate with unverified PASSED runs is rejected against verified baseline.
+        verified_base = [_make_trial("t-1", status=TrialStatus.PASSED, score=1.0, verified=True)]
+        unverified_cand = [
+            _make_trial(
+                "t-1",
+                status=TrialStatus.PASSED,
+                score=1.0,
+                verified=False,
+                uncached_input=50,
+                cached_input=50,
+                output_tokens=10,
+            )
+        ]
+        decision = evaluate_candidate_promotion(verified_base, unverified_cand, epsilon=0.05)
+        assert decision.promoted is False
+        assert decision.candidate_quality == 0.0
+        assert decision.classification == PromotionClassification.REJECTED_QUALITY_REGRESSION
+
+    def test_p1_canonical_task_identity_prevents_multidataset_collision_and_cross_model_task_drop(
+        self,
+    ):
+        # Multi-dataset trials sharing bare task_id="fix-git" but distinct harbor_task_id paths.
+        ds_a_base = _make_trial(
+            "fix-git",
+            extra_metadata={"harbor_task_id": {"path": "dataset_a/fix-git"}},
+        )
+        ds_b_base = _make_trial(
+            "fix-git",
+            extra_metadata={"harbor_task_id": {"path": "dataset_b/fix-git"}},
+        )
+        ds_a_cand = _make_trial(
+            "fix-git",
+            uncached_input=400,
+            extra_metadata={"harbor_task_id": {"path": "dataset_a/fix-git"}},
+        )
+        ds_b_cand = _make_trial(
+            "fix-git",
+            uncached_input=400,
+            extra_metadata={"harbor_task_id": {"path": "dataset_b/fix-git"}},
+        )
+
+        # 1) Same arm with dataset_a/fix-git and dataset_b/fix-git does NOT collide.
+        paired_ok = evaluate_candidate_promotion(
+            [ds_a_base, ds_b_base],
+            [ds_a_cand, ds_b_cand],
+            rate_card=(1.0, 0.1, 3.0),
+        )
+        assert paired_ok.promoted is True
+        assert paired_ok.paired_tasks == 2
+
+        # 2) Baseline dataset_a/fix-git vs candidate dataset_b/fix-git must NOT pair as "fix-git".
+        cross_ds = evaluate_candidate_promotion(
+            [ds_a_base],
+            [ds_b_cand],
+            rate_card=(1.0, 0.1, 3.0),
+        )
+        assert cross_ds.promoted is False
+        assert cross_ds.classification == PromotionClassification.INSUFFICIENT_EVIDENCE
+        assert "missing_in_candidate:dataset_a/fix-git" in cross_ds.reasons
+        assert "missing_in_baseline:dataset_b/fix-git" in cross_ds.reasons
+
+        # 3) Contradictory task_id vs harbor_task_id and bare ambiguous task_id fail closed.
+        contradictory = _make_trial(
+            "dataset_a/fix-git",
+            extra_metadata={"harbor_task_id": {"path": "dataset_b/fix-git"}},
+        )
+        contra_res = evaluate_candidate_promotion([ds_a_base], [contradictory])
+        assert contra_res.promoted is False
+        assert any("contradictory_task_identity" in r for r in contra_res.reasons)
+
+        ambiguous_bare = _make_trial("fix-git")
+        ambig_res = evaluate_candidate_promotion([ds_a_base, ds_b_base], [ambiguous_bare])
+        assert ambig_res.promoted is False
+        assert any("ambiguous_task_identity:fix-git" in r for r in ambig_res.reasons)
+
+        # 4) Cross-model transfer rejects when flash_candidate drops a failed/expensive task.
+        fb = [
+            _make_trial("t-0", model="deepseek-v4-flash", status=TrialStatus.PASSED, score=1.0),
+            _make_trial("t-1", model="deepseek-v4-flash", status=TrialStatus.FAILED, score=0.0),
+        ]
+        # Dropping t-1 would falsely inflate flash_candidate quality from 0.5 to 1.0.
+        fc_dropped = [
+            _make_trial("t-0", model="deepseek-v4-flash", status=TrialStatus.PASSED, score=1.0),
+        ]
+        sb = [
+            _make_trial(
+                "t-0", provider="openai", model="gpt-5.4", status=TrialStatus.PASSED, score=1.0
+            ),
+            _make_trial(
+                "t-1", provider="openai", model="gpt-5.4", status=TrialStatus.PASSED, score=1.0
+            ),
+        ]
+        sc = list(sb)
+        dropped_transfer = evaluate_cross_model_transfer(
+            flash_baseline=fb,
+            flash_candidate=fc_dropped,
+            strong_baseline=sb,
+            strong_candidate=sc,
+        )
+        assert dropped_transfer.comparability_valid is False
+        assert dropped_transfer.tag == CrossModelTransferTag.INSUFFICIENT_COMPARABILITY
+        assert dropped_transfer.gain_flash is None
+        assert dropped_transfer.interaction_ratio_ik is None
+        assert (
+            "flash_within:mismatched_scheduled_task_set" in dropped_transfer.comparability_reasons
+        )
+
+    def test_p2_distinct_model_identifier_and_non_inverted_tier_order(self):
+        # Same model differing only in max_output_tokens must be rejected.
+        scope_4k = model_scope_from_config(
+            {
+                "provider": "openai_compatible",
+                "model": "deepseek-v4-flash",
+                "max_output_tokens": 4000,
+            }
+        )
+        scope_8k = model_scope_from_config(
+            {
+                "provider": "openai_compatible",
+                "model": "deepseek-v4-flash",
+                "max_output_tokens": 8000,
+            }
+        )
+        same_model = validate_distinct_model_pair(scope_4k, scope_8k)
+        assert same_model["valid"] is False
+        assert same_model["reason"] == "identical_model_identifier"
+
+        # Inverted tier order (strong passed as flash_scope, flash passed as strong_scope) rejected.
+        strong_scope = model_scope_from_config({"provider": "openai", "model": "gpt-5.4"})
+        flash_scope = model_scope_from_config(
+            {"provider": "openai_compatible", "model": "deepseek-v4-flash"}
+        )
+        inverted = validate_distinct_model_pair(strong_scope, flash_scope)
+        assert inverted["valid"] is False
+        assert inverted["reason"] == "inverted_model_tier_order"
+
+        # End-to-end transfer rejects inverted arguments rather than returning 1/I_k.
+        strong_trials = [_make_trial("t-1", provider="openai", model="gpt-5.4")]
+        flash_trials = [_make_trial("t-1", model="deepseek-v4-flash")]
+        inv_eval = evaluate_cross_model_transfer(
+            flash_baseline=strong_trials,
+            flash_candidate=strong_trials,
+            strong_baseline=flash_trials,
+            strong_candidate=flash_trials,
+        )
+        assert inv_eval.comparability_valid is False
+        assert inv_eval.tag == CrossModelTransferTag.INSUFFICIENT_COMPARABILITY
+        assert "cross_tier:inverted_model_tier_order" in inv_eval.comparability_reasons
+
+    def test_p2_concurrent_four_thread_replay_locks_and_unifies_sidecar_path(
+        self,
+        tmp_path: Path,
+    ):
+        trial_dir = tmp_path / "runs" / "concurrent-trial__01"
+        trial_dir.mkdir(parents=True)
+        result_path = trial_dir / "result.json"
+        traj_path = trial_dir / "trajectory.jsonl"
+        payload = {
+            "trial_id": "concurrent-trial__01",
+            "task_id": "fix-git",
+            "status": "failed",
+            "score": 0.0,
+            "verified": True,
+            "verifier_output": "AssertionError",
+            "trajectory": [{"type": "tool_call", "tool": "bash", "error": "exit 1"}],
+            "tool_calls": [{"tool": "bash", "success": False}],
+            "error_log": ["AssertionError"],
+        }
+        result_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        traj_path.write_text(json.dumps(payload["trajectory"][0]) + "\n", encoding="utf-8")
+        result_bytes_before = result_path.read_bytes()
+        traj_bytes_before = traj_path.read_bytes()
+
+        barrier = threading.Barrier(4)
+
+        def worker(idx: int):
+            # Mix trial_dir and trial_dir / "result.json" targets across racing threads.
+            target = trial_dir if idx % 2 == 0 else result_path
+            barrier.wait(timeout=5.0)
+            return replay_archived_trial_directory(
+                target,
+                analyzer=lambda view: {"thread": idx, "task": view["task_id"]},
+                analyzer_name="ConcurrentAnalyzer",
+                analyzer_version=f"v1.{idx}",
+            )
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            receipts = list(pool.map(worker, range(4)))
+
+        assert sorted(r.receipt_sequence for r in receipts) == [1, 2, 3, 4]
+        assert not (trial_dir / "result.evaluation_receipts.jsonl").exists()
+        from_dir = load_archived_evaluation_receipts(trial_dir)
+        from_file = load_archived_evaluation_receipts(result_path)
+        assert from_dir == from_file
+        assert [r["receipt_sequence"] for r in from_dir] == [1, 2, 3, 4]
+        assert result_path.read_bytes() == result_bytes_before
+        assert traj_path.read_bytes() == traj_bytes_before
+
+    def test_p2_explicit_diagnostic_slice_holdout_contamination_and_slice_size_bounds(self):
+        tasks = [f"task-{i:02d}" for i in range(30)]
+        held_in, held_out = partition_holdout_tasks(tasks, fraction=0.3, seed=5)
+        assert len(held_out) >= 2
+
+        # diagnostic_slice_size == 0 must return empty slice, never full held_in.
+        empty_diag, out_zero = select_disjoint_diagnostic_slice(
+            tasks,
+            holdout_fraction=0.3,
+            holdout_seed=5,
+            diagnostic_slice_size=0,
+        )
+        assert empty_diag == []
+        assert out_zero == held_out
+
+        # diagnostic_slice_size < 0 must raise ValueError.
+        with pytest.raises(ValueError, match="diagnostic_slice_size must be >= 0"):
+            select_disjoint_diagnostic_slice(tasks, diagnostic_slice_size=-1)
+        with pytest.raises(ValueError, match="diagnostic_slice_size must be >= 0"):
+            run_two_speed_validation_funnel(all_task_ids=tasks, diagnostic_slice_size=-2)
+
+        # Explicit diagnostic_slice_tasks containing a holdout-partition task must fail closed
+        # even when held_out_tasks lists only a different subset (no direct list intersection).
+        leaked_task = held_out[0]
+        other_holdout = [held_out[1]]
+        assert is_holdout_task(leaked_task, fraction=0.3, seed=5) is True
+        assert set([leaked_task]).isdisjoint(set(other_holdout))
+
+        contaminated_res = run_two_speed_validation_funnel(
+            diagnostic_slice_tasks=[held_in[0], leaked_task],
+            held_out_tasks=other_holdout,
+            holdout_fraction=0.3,
+            holdout_seed=5,
+            diagnostic_runner=lambda ts: [_make_trial(t) for t in ts],
+            held_out_runner=lambda ts: [_make_trial(t) for t in ts],
+        )
+        assert contaminated_res.promoted is False
+        assert contaminated_res.stopped_at_stage == "disjointness_check"
+        assert contaminated_res.diagnostic_slice_ran is False
+        assert contaminated_res.held_out_ran is False
+        assert any(
+            f"diagnostic_slice_contains_holdout_task:{leaked_task}" in r
+            for r in contaminated_res.reasons
+        )
+
+    def test_p3_trial_is_infrastructure_failure_supports_mapping_dicts(self):
+        infra_model = _make_trial(
+            "t-infra",
+            status=TrialStatus.ERROR,
+            score=0.0,
+            verified=False,
+            extra_metadata=finalized_infra_metadata(),
+        )
+        infra_dict = infra_model.model_dump(mode="json")
+        assert trial_is_infrastructure_failure(infra_model) is True
+        assert trial_is_infrastructure_failure(infra_dict) is True
+
+        verified_dict = {**infra_dict, "verified": True}
+        assert trial_is_infrastructure_failure(verified_dict) is False
+
+        passed_dict = _make_trial("t-pass").model_dump(mode="json")
+        metrics = compute_ratio_of_totals_efficiency([passed_dict, infra_dict])
+        assert metrics.total_runs == 2
+        assert metrics.infrastructure_excluded_runs == 1
+        assert metrics.scheduled_runs == 1
+        assert metrics.suite_quality == pytest.approx(1.0)

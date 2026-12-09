@@ -12,8 +12,10 @@ without ever mutating or overwriting historical Harbor ground-truth verdicts.
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,6 +24,18 @@ from typing import Any
 
 RECEIPT_SCHEMA_VERSION = 1
 DEFAULT_RECEIPTS_FILENAME = "evaluation_receipts.jsonl"
+_SIDECAR_LOCKS: dict[str, threading.Lock] = {}
+_SIDECAR_LOCKS_GUARD = threading.Lock()
+
+
+def _get_sidecar_lock(sidecar_path: Path) -> threading.Lock:
+    key = str(sidecar_path.resolve())
+    with _SIDECAR_LOCKS_GUARD:
+        lock = _SIDECAR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SIDECAR_LOCKS[key] = lock
+        return lock
 
 HARBOR_GROUND_TRUTH_FIELDS = (
     "trial_id",
@@ -241,7 +255,11 @@ def replay_archived_trajectory_pack(
         if isinstance(existing_raw, list)
         else []
     )
-    next_sequence = len(existing_receipts) + 1
+    max_prior = max(
+        (int(item.get("receipt_sequence") or 0) for item in existing_receipts),
+        default=0,
+    )
+    next_sequence = max(len(existing_receipts), max_prior) + 1
     receipt = _build_receipt(
         analyzer_name=resolved_name,
         analyzer_version=analyzer_version,
@@ -271,6 +289,8 @@ def _receipts_path_for_archive(
             raise FileNotFoundError(f"Archived trial result.json not found in {target}")
         return result_file, target / receipts_filename
     if target.is_file():
+        if target.name == "result.json":
+            return target, target.parent / receipts_filename
         sidecar = target.with_name(f"{target.stem}.{receipts_filename}")
         return target, sidecar
     raise FileNotFoundError(f"Archived trajectory target does not exist: {target}")
@@ -331,20 +351,34 @@ def replay_archived_trial_directory(
                     events.append(decoded)
         pack_data["trajectory"] = events
 
-    existing_receipts = load_archived_evaluation_receipts(
-        archive_path,
-        receipts_filename=receipts_filename,
-    )
-    pack_data["evaluation_receipts"] = existing_receipts
-    _, receipt = replay_archived_trajectory_pack(
-        pack_data,
-        analyzer=analyzer,
-        analyzer_version=analyzer_version,
-        analyzer_name=analyzer_name,
-    )
-
-    with sidecar.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(receipt.to_dict(), sort_keys=True, ensure_ascii=False) + "\n")
+    thread_lock = _get_sidecar_lock(sidecar)
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    with thread_lock, sidecar.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.seek(0)
+            existing_receipts: list[dict[str, Any]] = []
+            for raw_line in handle.read().splitlines():
+                stripped_line = raw_line.strip()
+                if not stripped_line:
+                    continue
+                parsed_line = json.loads(stripped_line)
+                if isinstance(parsed_line, dict):
+                    existing_receipts.append(parsed_line)
+            working_pack = copy.deepcopy(pack_data)
+            working_pack["evaluation_receipts"] = existing_receipts
+            _, receipt = replay_archived_trajectory_pack(
+                working_pack,
+                analyzer=analyzer,
+                analyzer_version=analyzer_version,
+                analyzer_name=analyzer_name,
+            )
+            handle.seek(0, 2)
+            serialized = json.dumps(receipt.to_dict(), sort_keys=True, ensure_ascii=False)
+            handle.write(serialized + "\n")
+            handle.flush()
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     if result_file.read_bytes() != original_result_bytes:
         raise RuntimeError("Archived result.json bytes were modified during read-only replay")
