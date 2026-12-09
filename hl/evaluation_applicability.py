@@ -14,11 +14,25 @@ resolve strictly to ``unknown`` without backfilling from the current run.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from hl.model_scope import MODEL_SCOPE_KEYS, model_scope_from_config, normalize_model_config
+from bench.worker_metrics import compute_ratio_of_totals_efficiency
+from hl.model_scope import (
+    MODEL_SCOPE_KEYS,
+    model_scope_from_config,
+    normalize_model_config,
+    validate_distinct_model_pair,
+)
+from hl.task_identity import DatasetTaskResolver, resolve_arms_scheduled_tasks
+from hl.types import (
+    CrossModelTransferEvaluation,
+    CrossModelTransferTag,
+    SuiteEfficiencyMetrics,
+    trial_is_infrastructure_failure,
+)
 
 COMPARABILITY_DIMENSIONS = (
     "worker_config",
@@ -486,3 +500,468 @@ def extract_harness_change_identity(source: Mapping[str, Any] | None) -> dict[st
     if isinstance(changed_files, list) and changed_files:
         identity["changed_files"] = [str(item) for item in changed_files[:20]]
     return identity
+
+def compute_harness_gain_ratio(
+    baseline_metric: float | None,
+    candidate_metric: float | None,
+) -> float | None:
+    """Compute multiplicative harness gain ratio G_k(h_1 | h_0; m) = M(h_1; m) / M(h_0; m)."""
+    if baseline_metric is None or candidate_metric is None:
+        return None
+    if isinstance(baseline_metric, bool) or isinstance(candidate_metric, bool):
+        return None
+    try:
+        base_val = float(baseline_metric)
+        cand_val = float(candidate_metric)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(base_val) and math.isfinite(cand_val)):
+        return None
+    if base_val <= 0.0 or cand_val < 0.0:
+        return None
+    return cand_val / base_val
+
+
+def _scheduled_trials_only(
+    trials: Sequence[Any],
+    *,
+    exclude_finalized_infrastructure: bool = True,
+) -> list[Any]:
+    return [
+        t for t in trials
+        if not (exclude_finalized_infrastructure and trial_is_infrastructure_failure(t))
+    ]
+
+
+def _unpack_transfer_arm(
+    arm: Any,
+    *,
+    token_weights: Any = None,
+    rate_card: Any = None,
+    strict_verified_flag: bool = True,
+    exclude_finalized_infrastructure: bool = True,
+) -> tuple[dict[str, Any], SuiteEfficiencyMetrics | None, dict[str, float], list[Any] | None]:
+    """Normalize an arm input into (conditions, suite_metrics, scalar_metrics, scheduled_trials)."""
+    scalar_metrics: dict[str, float] = {}
+    scheduled_trials: list[Any] | None = None
+    if isinstance(arm, Mapping):
+        trials = arm.get("trials")
+        if isinstance(trials, Sequence) and not isinstance(trials, (str, bytes)):
+            trial_list = list(trials)
+            scheduled_trials = _scheduled_trials_only(
+                trial_list,
+                exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+            )
+            obs = [extract_trial_observation(t) for t in trial_list]
+            if any(
+                k in arm
+                for k in (
+                    "comparability_conditions",
+                    "evaluation_conditions",
+                    "worker_config",
+                    "model_scope",
+                    "task_split",
+                    "evaluator",
+                    "tool_env_interface",
+                )
+            ):
+                obs.append(extract_condition_observation(arm))
+            merged_conds = merge_condition_observations(obs)
+            suite_metrics = compute_ratio_of_totals_efficiency(
+                trial_list,
+                token_weights=token_weights,
+                rate_card=rate_card,
+                strict_verified_flag=strict_verified_flag,
+                exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+            )
+        else:
+            raw_tids = arm.get("scheduled_task_ids")
+            if raw_tids is None:
+                raw_tids = arm.get("task_ids")
+            if isinstance(raw_tids, Sequence) and not isinstance(raw_tids, (str, bytes)):
+                scheduled_trials = [{"task_id": tid} for tid in raw_tids]
+            if "conditions" in arm and "status_by_dimension" in arm:
+                merged_conds = dict(arm)
+            else:
+                merged_conds = merge_condition_observations([extract_condition_observation(arm)])
+            raw_metrics = arm.get("metrics")
+            if isinstance(raw_metrics, SuiteEfficiencyMetrics):
+                suite_metrics = raw_metrics
+            elif isinstance(raw_metrics, Mapping) and "scheduled_runs" in raw_metrics:
+                suite_metrics = SuiteEfficiencyMetrics.model_validate(raw_metrics)
+            else:
+                suite_metrics = None
+                metric_src = raw_metrics if isinstance(raw_metrics, Mapping) else arm
+                metric_keys = (
+                    "eta_cost", "eta_tau", "eta_tokens", "quality", "suite_quality", "metric",
+                )
+                for m_key in metric_keys:
+                    val = metric_src.get(m_key)
+                    if val is not None and not isinstance(val, bool):
+                        try:
+                            f_val = float(val)
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(f_val):
+                            canon_key = "quality" if m_key == "suite_quality" else m_key
+                            scalar_metrics[canon_key] = f_val
+    elif isinstance(arm, Sequence) and not isinstance(arm, (str, bytes)):
+        trial_list = list(arm)
+        scheduled_trials = _scheduled_trials_only(
+            trial_list,
+            exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+        )
+        merged_conds = merge_condition_observations(
+            [extract_trial_observation(t) for t in trial_list]
+        )
+        suite_metrics = compute_ratio_of_totals_efficiency(
+            trial_list,
+            token_weights=token_weights,
+            rate_card=rate_card,
+            strict_verified_flag=strict_verified_flag,
+            exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+        )
+    else:
+        merged_conds = merge_condition_observations([])
+        suite_metrics = None
+
+    if suite_metrics is not None:
+        if suite_metrics.eta_cost is not None:
+            scalar_metrics.setdefault("eta_cost", suite_metrics.eta_cost)
+        if suite_metrics.eta_tau is not None:
+            scalar_metrics.setdefault("eta_tau", suite_metrics.eta_tau)
+        if (
+            suite_metrics.exact_exclusive_tokens is not None
+            and suite_metrics.exact_exclusive_tokens.get("total_tokens", 0) > 0
+        ):
+            scalar_metrics.setdefault(
+                "eta_tokens",
+                suite_metrics.verified_value_total
+                / float(suite_metrics.exact_exclusive_tokens["total_tokens"]),
+            )
+        if suite_metrics.scheduled_runs > 0:
+            scalar_metrics.setdefault("quality", suite_metrics.suite_quality)
+    return merged_conds, suite_metrics, scalar_metrics, scheduled_trials
+
+
+def _check_cross_model_scheduled_task_sets(
+    *,
+    flash_baseline_trials: Sequence[Any] | None,
+    flash_candidate_trials: Sequence[Any] | None,
+    strong_baseline_trials: Sequence[Any] | None,
+    strong_candidate_trials: Sequence[Any] | None,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
+    exclude_finalized_infrastructure: bool = True,
+) -> list[str]:
+    named = (
+        ("flash_baseline", flash_baseline_trials),
+        ("flash_candidate", flash_candidate_trials),
+        ("strong_baseline", strong_baseline_trials),
+        ("strong_candidate", strong_candidate_trials),
+    )
+    provided_flags = [trials is not None for _, trials in named]
+    if not any(provided_flags):
+        return []
+    if not all(provided_flags):
+        return ["mixed_trial_and_scalar_arms_missing_scheduled_task_set"]
+
+    sched_arms = [
+        _scheduled_trials_only(
+            list(trials or ()),
+            exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+        )
+        for _, trials in named
+    ]
+    arm_maps, arm_errors = resolve_arms_scheduled_tasks(
+        sched_arms,
+        dataset_path=dataset_path,
+        task_resolver=task_resolver,
+    )
+    reasons: list[str] = []
+    for (arm_name, _), sched, errs in zip(named, sched_arms, arm_errors, strict=True):
+        if not sched:
+            reasons.append(f"{arm_name}:empty_scheduled_tasks")
+        for err in errs:
+            reasons.append(f"{arm_name}:{err}")
+    if reasons:
+        return reasons
+
+    fb_set = set(arm_maps[0])
+    fc_set = set(arm_maps[1])
+    sb_set = set(arm_maps[2])
+    sc_set = set(arm_maps[3])
+    if fb_set != fc_set:
+        reasons.append("flash_within:mismatched_scheduled_task_set")
+    if sb_set != sc_set:
+        reasons.append("strong_within:mismatched_scheduled_task_set")
+    if fb_set != sb_set or fc_set != sc_set:
+        reasons.append("cross_tier:mismatched_scheduled_task_set")
+    return reasons
+
+
+def verify_cross_model_pair_applicability(
+    *,
+    flash_baseline_conditions: Mapping[str, Any],
+    flash_candidate_conditions: Mapping[str, Any],
+    strong_baseline_conditions: Mapping[str, Any],
+    strong_candidate_conditions: Mapping[str, Any],
+    flash_manifest: Mapping[str, Any] | None = None,
+    strong_manifest: Mapping[str, Any] | None = None,
+    flash_baseline_trials: Sequence[Any] | None = None,
+    flash_candidate_trials: Sequence[Any] | None = None,
+    strong_baseline_trials: Sequence[Any] | None = None,
+    strong_candidate_trials: Sequence[Any] | None = None,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
+    exclude_finalized_infrastructure: bool = True,
+) -> dict[str, Any]:
+    """Verify #168 comparability and canonical scheduled task-set parity across 2x2 arms.
+
+    1. Within m_flash, h_0 and h_1 must be ``applicable`` (identical worker_config,
+       task_split, evaluator, and tool_env_interface) and share identical canonical
+       scheduled task sets when trial sequences are supplied.
+    2. Within m_strong, h_0 and h_1 must be ``applicable`` and share identical
+       canonical scheduled task sets.
+    3. Across m_flash vs m_strong, task_split, evaluator, tool_env_interface, and
+       canonical scheduled task sets must match while worker_config represents two
+       distinct, non-inverted model identifiers.
+    4. Optional harness_change_identity fields on manifests must not conflict.
+    """
+    reasons: list[str] = []
+    flash_within = compare_evaluation_applicability(
+        flash_baseline_conditions,
+        flash_candidate_conditions,
+    )
+    if flash_within["status"] != "applicable":
+        reasons.extend(f"flash_within:{r}" for r in flash_within["reasons"])
+
+    strong_within = compare_evaluation_applicability(
+        strong_baseline_conditions,
+        strong_candidate_conditions,
+    )
+    if strong_within["status"] != "applicable":
+        reasons.extend(f"strong_within:{r}" for r in strong_within["reasons"])
+
+    cross_tier = compare_evaluation_applicability(
+        flash_baseline_conditions,
+        strong_baseline_conditions,
+    )
+    for dim in cross_tier["missing_or_conflicting_dimensions"]:
+        reasons.append(f"cross_tier:incomplete_{dim}")
+    for dim in cross_tier["mismatched_dimensions"]:
+        if dim != "worker_config":
+            reasons.append(f"cross_tier:mismatched_{dim}")
+
+    fb_worker = (flash_baseline_conditions.get("conditions") or {}).get("worker_config") or {}
+    sb_worker = (strong_baseline_conditions.get("conditions") or {}).get("worker_config") or {}
+    flash_scope = str(fb_worker.get("scope") or "")
+    strong_scope = str(sb_worker.get("scope") or "")
+    pair_check = validate_distinct_model_pair(flash_scope, strong_scope)
+    if not pair_check["valid"]:
+        reasons.append(f"cross_tier:{pair_check['reason']}")
+
+    if flash_manifest is not None and strong_manifest is not None:
+        flash_id = extract_harness_change_identity(flash_manifest)
+        strong_id = extract_harness_change_identity(strong_manifest)
+        for id_key in ("candidate_commit", "diff_sha256", "base_commit"):
+            f_val = flash_id.get(id_key)
+            s_val = strong_id.get(id_key)
+            if f_val and s_val and f_val != s_val:
+                reasons.append(f"mismatched_harness_change_{id_key}")
+
+    reasons.extend(
+        _check_cross_model_scheduled_task_sets(
+            flash_baseline_trials=flash_baseline_trials,
+            flash_candidate_trials=flash_candidate_trials,
+            strong_baseline_trials=strong_baseline_trials,
+            strong_candidate_trials=strong_candidate_trials,
+            dataset_path=dataset_path,
+            task_resolver=task_resolver,
+            exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+        )
+    )
+
+    dedup_reasons = sorted(set(reasons))
+    return {
+        "valid": not dedup_reasons,
+        "flash_scope": pair_check["flash_scope"],
+        "strong_scope": pair_check["strong_scope"],
+        "pair": pair_check,
+        "reasons": dedup_reasons or ["cross_model_conditions_verified"],
+    }
+
+
+def evaluate_cross_model_transfer(
+    *,
+    flash_baseline: Any,
+    flash_candidate: Any,
+    strong_baseline: Any,
+    strong_candidate: Any,
+    metric: str = "auto",
+    token_weights: Any = None,
+    rate_card: Any = None,
+    enforce_applicability: bool = True,
+    strict_verified_flag: bool = True,
+    exclude_finalized_infrastructure: bool = True,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
+    flash_manifest: Mapping[str, Any] | None = None,
+    strong_manifest: Mapping[str, Any] | None = None,
+) -> CrossModelTransferEvaluation:
+    """Evaluate cross-model generational survival I_k = G_k(m_strong) / G_k(m_flash).
+
+    Candidates whose positive Flash gain (G_k(m_flash) > 1.0) disappears on the
+    stronger model (G_k(m_strong) <= 1.0) are automatically tagged
+    ``model_specific_shim`` with ``retire_on_model_upgrade=True``.
+    """
+    fb_conds, _, fb_scalars, fb_trials = _unpack_transfer_arm(
+        flash_baseline,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        strict_verified_flag=strict_verified_flag,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+    fc_conds, _, fc_scalars, fc_trials = _unpack_transfer_arm(
+        flash_candidate,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        strict_verified_flag=strict_verified_flag,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+    sb_conds, _, sb_scalars, sb_trials = _unpack_transfer_arm(
+        strong_baseline,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        strict_verified_flag=strict_verified_flag,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+    sc_conds, _, sc_scalars, sc_trials = _unpack_transfer_arm(
+        strong_candidate,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        strict_verified_flag=strict_verified_flag,
+        exclude_finalized_infrastructure=exclude_finalized_infrastructure,
+    )
+
+    task_set_reasons = _check_cross_model_scheduled_task_sets(
+        flash_baseline_trials=fb_trials,
+        flash_candidate_trials=fc_trials,
+        strong_baseline_trials=sb_trials,
+        strong_candidate_trials=sc_trials,
+        dataset_path=dataset_path,
+        task_resolver=task_resolver,
+        exclude_finalized_infrastructure=False,
+    )
+    applicability = verify_cross_model_pair_applicability(
+        flash_baseline_conditions=fb_conds,
+        flash_candidate_conditions=fc_conds,
+        strong_baseline_conditions=sb_conds,
+        strong_candidate_conditions=sc_conds,
+        flash_manifest=flash_manifest,
+        strong_manifest=strong_manifest,
+        flash_baseline_trials=fb_trials,
+        flash_candidate_trials=fc_trials,
+        strong_baseline_trials=sb_trials,
+        strong_candidate_trials=sc_trials,
+        dataset_path=dataset_path,
+        task_resolver=task_resolver,
+        exclude_finalized_infrastructure=False,
+    )
+    flash_scope = applicability["flash_scope"]
+    strong_scope = applicability["strong_scope"]
+    if task_set_reasons or (enforce_applicability and not applicability["valid"]):
+        return CrossModelTransferEvaluation(
+            tag=CrossModelTransferTag.INSUFFICIENT_COMPARABILITY,
+            retire_on_model_upgrade=False,
+            comparability_valid=False,
+            flash_model_scope=flash_scope,
+            strong_model_scope=strong_scope,
+            comparability_reasons=(
+                applicability["reasons"]
+                if enforce_applicability
+                else sorted(set(task_set_reasons))
+            ),
+        )
+
+    candidate_order = (
+        ("eta_cost", "eta_tau", "eta_tokens", "quality", "metric")
+        if metric == "auto"
+        else (metric,)
+    )
+    selected_metric: str | None = None
+    for m_name in candidate_order:
+        if all(m_name in arm_map for arm_map in (fb_scalars, fc_scalars, sb_scalars, sc_scalars)):
+            selected_metric = m_name
+            break
+
+    if selected_metric is None:
+        return CrossModelTransferEvaluation(
+            tag=CrossModelTransferTag.INSUFFICIENT_COMPARABILITY,
+            retire_on_model_upgrade=False,
+            comparability_valid=False,
+            flash_model_scope=flash_scope,
+            strong_model_scope=strong_scope,
+            comparability_reasons=[*applicability["reasons"], f"missing_metric:{metric}"],
+        )
+
+    fb_val = fb_scalars[selected_metric]
+    fc_val = fc_scalars[selected_metric]
+    sb_val = sb_scalars[selected_metric]
+    sc_val = sc_scalars[selected_metric]
+    g_flash = compute_harness_gain_ratio(fb_val, fc_val)
+    g_strong = compute_harness_gain_ratio(sb_val, sc_val)
+    if g_flash is None or g_strong is None or g_flash <= 0.0:
+        return CrossModelTransferEvaluation(
+            tag=CrossModelTransferTag.INSUFFICIENT_COMPARABILITY,
+            retire_on_model_upgrade=False,
+            comparability_valid=False,
+            metric_used=selected_metric,
+            flash_model_scope=flash_scope,
+            strong_model_scope=strong_scope,
+            flash_baseline_metric=fb_val,
+            flash_candidate_metric=fc_val,
+            strong_baseline_metric=sb_val,
+            strong_candidate_metric=sc_val,
+            gain_flash=g_flash,
+            gain_strong=g_strong,
+            comparability_reasons=["nonpositive_baseline_or_undefined_gain_ratio"],
+        )
+
+    ik = g_strong / g_flash
+    excess_retention = (
+        (g_strong - 1.0) / (g_flash - 1.0)
+        if g_flash > 1.0
+        else None
+    )
+
+    if g_flash > 1.0 and g_strong <= 1.0:
+        tag = CrossModelTransferTag.MODEL_SPECIFIC_SHIM
+        retire = True
+    elif g_flash > 1.0 and g_strong > 1.0:
+        tag = CrossModelTransferTag.PERSISTENT_GAIN
+        retire = False
+    elif g_flash <= 1.0 and g_strong > 1.0:
+        tag = CrossModelTransferTag.STRONG_MODEL_ONLY_GAIN
+        retire = False
+    else:
+        tag = CrossModelTransferTag.NO_CROSS_MODEL_GAIN
+        retire = True
+
+    return CrossModelTransferEvaluation(
+        tag=tag,
+        retire_on_model_upgrade=retire,
+        comparability_valid=applicability["valid"],
+        metric_used=selected_metric,
+        flash_model_scope=flash_scope,
+        strong_model_scope=strong_scope,
+        flash_baseline_metric=fb_val,
+        flash_candidate_metric=fc_val,
+        strong_baseline_metric=sb_val,
+        strong_candidate_metric=sc_val,
+        gain_flash=g_flash,
+        gain_strong=g_strong,
+        interaction_ratio_ik=ik,
+        excess_gain_retention=excess_retention,
+        comparability_reasons=applicability["reasons"],
+    )

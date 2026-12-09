@@ -22,18 +22,23 @@ This maps directly to the HL loop from the paper:
 
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import hashlib
 import json
+import re
 import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from bench.scoring import Scoring
+from bench.worker_metrics import compute_ratio_of_totals_efficiency
 from hl.attribution import FailureAttributor
-from hl.system import HeuristicSystem
-from hl.coupling import CouplingTracker
 from hl.compression import CompressionEngine
+from hl.coupling import CouplingTracker
+from hl.frontier import evaluate_candidate_promotion
 from hl.goals import (
     GoalStore,
     is_explicit_goal_completion_reason,
@@ -41,8 +46,12 @@ from hl.goals import (
 )
 from hl.memory import FileSystemMemory
 from hl.model_scope import model_config_from_trial, model_scope_from_trial
+from hl.regression_split import is_holdout_task, partition_holdout_tasks
+from hl.system import HeuristicSystem
 from hl.types import (
+    CandidatePromotionDecision,
     FeedbackSignal,
+    NonInferiorityGateConfig,
     RegressionSnapshot,
     TrialResult,
     TrialStatus,
@@ -743,6 +752,694 @@ class HLLoop:
                 summary_path=getattr(update_result, "summary_path", None),
                 review=getattr(update_result, "review", None),
             )
+
+
+    def audit_request_preflight(
+        self,
+        *,
+        tool_registry: Any = None,
+        tool_schemas: Any = None,
+        system_prompt: Any = None,
+        turn_requests: Sequence[Mapping[str, Any]] | None = None,
+        repo_root: str | Path | None = None,
+        max_tool_schema_bytes: int | None = None,
+        max_static_prefix_bytes: int | None = None,
+    ) -> KeylessPreflightResult:
+        """Run inner-loop keyless static request-prefix and tool-schema footprint check."""
+        return audit_worker_request_preflight(
+            tool_registry=tool_registry,
+            tool_schemas=tool_schemas,
+            system_prompt=system_prompt,
+            turn_requests=turn_requests,
+            repo_root=repo_root,
+            max_tool_schema_bytes=max_tool_schema_bytes,
+            max_static_prefix_bytes=max_static_prefix_bytes,
+        )
+
+    def run_two_speed_validation(
+        self,
+        *,
+        all_task_ids: Sequence[str] | None = None,
+        diagnostic_slice_tasks: Sequence[str] | None = None,
+        held_out_tasks: Sequence[str] | None = None,
+        diagnostic_slice_size: int | None = None,
+        holdout_fraction: float | None = None,
+        holdout_seed: int | None = None,
+        diagnostic_runner: Callable[[list[str]], Sequence[Any]] | None = None,
+        held_out_runner: Callable[[list[str]], Sequence[Any]] | None = None,
+        agent_runner: Any = None,
+        task_instructions: Mapping[str, str] | None = None,
+        task_contexts: Mapping[str, dict[str, Any]] | None = None,
+        diagnostic_baseline_trials: Sequence[Any] | None = None,
+        held_out_baseline_trials: Sequence[Any] | None = None,
+        non_inferiority_gate: NonInferiorityGateConfig | None = None,
+        token_weights: Any = None,
+        rate_card: Any = None,
+        min_diagnostic_quality: float = 1.0,
+        min_holdout_quality: float = 1.0,
+        require_efficiency_on_slice: bool = False,
+        require_efficiency_on_holdout: bool = False,
+        preflight_kwargs: Mapping[str, Any] | None = None,
+    ) -> TwoSpeedFunnelResult:
+        """Execute keyless preflight -> diagnostic slice -> disjoint held-out Harbor funnel."""
+        eff_fraction = (
+            self.regression_holdout_fraction
+            if holdout_fraction is None
+            else holdout_fraction
+        )
+        eff_seed = (
+            self.regression_holdout_seed
+            if holdout_seed is None
+            else holdout_seed
+        )
+        return run_two_speed_validation_funnel(
+            all_task_ids=all_task_ids,
+            diagnostic_slice_tasks=diagnostic_slice_tasks,
+            held_out_tasks=held_out_tasks,
+            diagnostic_slice_size=diagnostic_slice_size,
+            holdout_fraction=eff_fraction,
+            holdout_seed=eff_seed,
+            diagnostic_runner=diagnostic_runner,
+            held_out_runner=held_out_runner,
+            agent_runner=agent_runner,
+            task_instructions=task_instructions,
+            task_contexts=task_contexts,
+            diagnostic_baseline_trials=diagnostic_baseline_trials,
+            held_out_baseline_trials=held_out_baseline_trials,
+            non_inferiority_gate=non_inferiority_gate,
+            token_weights=token_weights,
+            rate_card=rate_card,
+            min_diagnostic_quality=min_diagnostic_quality,
+            min_holdout_quality=min_holdout_quality,
+            require_efficiency_on_slice=require_efficiency_on_slice,
+            require_efficiency_on_holdout=require_efficiency_on_holdout,
+            preflight_kwargs=preflight_kwargs,
+        )
+
+
+@dataclass(frozen=True)
+class KeylessPreflightResult:
+    """Outcome of zero-API-key static request-prefix stability and schema footprint check."""
+
+    passed: bool
+    prefix_byte_stable: bool
+    schemas_valid: bool
+    footprint_within_budget: bool
+    rust_core_contract_verified: bool
+    tool_count: int
+    tool_schemas_utf8_bytes: int
+    per_tool_schema_bytes: dict[str, int]
+    system_prompt_utf8_bytes: int
+    static_prefix_utf8_bytes: int
+    static_prefix_sha256: str
+    max_tool_schema_bytes: int | None = None
+    max_static_prefix_bytes: int | None = None
+    reasons: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "prefix_byte_stable": self.prefix_byte_stable,
+            "schemas_valid": self.schemas_valid,
+            "footprint_within_budget": self.footprint_within_budget,
+            "rust_core_contract_verified": self.rust_core_contract_verified,
+            "tool_count": self.tool_count,
+            "tool_schemas_utf8_bytes": self.tool_schemas_utf8_bytes,
+            "per_tool_schema_bytes": dict(self.per_tool_schema_bytes),
+            "system_prompt_utf8_bytes": self.system_prompt_utf8_bytes,
+            "static_prefix_utf8_bytes": self.static_prefix_utf8_bytes,
+            "static_prefix_sha256": self.static_prefix_sha256,
+            "max_tool_schema_bytes": self.max_tool_schema_bytes,
+            "max_static_prefix_bytes": self.max_static_prefix_bytes,
+            "reasons": list(self.reasons),
+        }
+
+
+@dataclass(frozen=True)
+class TwoSpeedFunnelResult:
+    """Outcome of two-speed validation funnel (preflight -> diagnostic slice -> Harbor)."""
+
+    promoted: bool
+    stopped_at_stage: str
+    preflight: KeylessPreflightResult | None
+    diagnostic_slice_tasks: list[str]
+    held_out_tasks: list[str]
+    diagnostic_slice_ran: bool
+    held_out_ran: bool
+    diagnostic_trials: list[Any] = field(default_factory=list)
+    held_out_trials: list[Any] = field(default_factory=list)
+    diagnostic_decision: CandidatePromotionDecision | None = None
+    held_out_decision: CandidatePromotionDecision | None = None
+    reasons: list[str] = field(default_factory=list)
+
+
+def _default_worker_tool_registry() -> Any:
+    from harness.tools.done import DoneTool
+    from harness.tools.file_edit import FileEditTool
+    from harness.tools.file_read import FileReadTool
+    from harness.tools.file_write import FileWriteTool
+    from harness.tools.goal import GoalReadTool
+    from harness.tools.registry import ToolRegistry
+    from harness.tools.search import GlobTool, GrepTool
+    from harness.tools.shell import ShellTool
+    from harness.tools.todo import TodoReadTool, TodoStore, TodoWriteTool
+    from harness.tools.verify import VerifyTool
+
+    todo_store = TodoStore()
+    registry = ToolRegistry()
+    for tool in (
+        ShellTool(),
+        FileReadTool(),
+        FileEditTool(),
+        FileWriteTool(),
+        GrepTool(),
+        GlobTool(),
+        TodoReadTool(store=todo_store),
+        TodoWriteTool(store=todo_store),
+        GoalReadTool(),
+        VerifyTool(),
+        DoneTool(),
+    ):
+        registry.register(tool)
+    return registry
+
+
+def _inspect_rust_worker_prefix_source(repo_root: Path) -> tuple[str | None, bool, list[str]]:
+    rust_main = repo_root / "crates" / "hl-worker-core" / "src" / "main.rs"
+    if not rust_main.is_file():
+        return None, False, ["missing_rust_worker_source"]
+    text = rust_main.read_text(encoding="utf-8")
+    reasons: list[str] = []
+    required_markers = (
+        "fn render_system_prompt(",
+        "fn request_size_bytes(",
+        "fn public_worker_messages(",
+    )
+    for marker in required_markers:
+        if marker not in text:
+            reasons.append(f"missing_rust_contract:{marker}")
+    match = re.search(
+        r"fn\s+default_system_prompt\(\)\s*->\s*String\s*\{\s*r#\"(.*?)\"#\s*\.to_string\(\)",
+        text,
+        flags=re.DOTALL,
+    )
+    prompt_literal = match.group(1) if match else None
+    if prompt_literal is None:
+        reasons.append("unable_to_extract_default_system_prompt")
+    return prompt_literal, not reasons, reasons
+
+
+def _serialize_compact_utf8(payload: Any) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _validate_openai_tool_schemas(
+    schemas: Sequence[Mapping[str, Any]],
+) -> tuple[bool, dict[str, int], list[str]]:
+    reasons: list[str] = []
+    per_tool_bytes: dict[str, int] = {}
+    seen_names: set[str] = set()
+    if not schemas:
+        return False, {}, ["empty_tool_schemas"]
+    for idx, schema in enumerate(schemas):
+        if not isinstance(schema, Mapping):
+            reasons.append(f"tool_schema_{idx}_not_mapping")
+            continue
+        if schema.get("type") != "function":
+            reasons.append(f"tool_schema_{idx}_invalid_type")
+        fn = schema.get("function")
+        if not isinstance(fn, Mapping):
+            reasons.append(f"tool_schema_{idx}_missing_function")
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            reasons.append(f"tool_schema_{idx}_empty_name")
+            continue
+        if name in seen_names:
+            reasons.append(f"duplicate_tool_schema_name:{name}")
+        seen_names.add(name)
+        desc = str(fn.get("description") or "").strip()
+        if not desc:
+            reasons.append(f"tool_schema_{name}_empty_description")
+        params = fn.get("parameters")
+        if not isinstance(params, Mapping):
+            reasons.append(f"tool_schema_{name}_invalid_parameters")
+        per_tool_bytes[name] = len(_serialize_compact_utf8(schema))
+    return not reasons, per_tool_bytes, reasons
+
+
+def audit_worker_request_preflight(
+    *,
+    tool_registry: Any = None,
+    tool_schemas: (
+        Sequence[Mapping[str, Any]] | Callable[[], Sequence[Mapping[str, Any]]] | None
+    ) = None,
+    system_prompt: str | Callable[[], str] | None = None,
+    turn_requests: Sequence[Mapping[str, Any]] | None = None,
+    repo_root: str | Path | None = None,
+    simulated_turns: int = 3,
+    max_tool_schema_bytes: int | None = None,
+    max_static_prefix_bytes: int | None = None,
+) -> KeylessPreflightResult:
+    """Keyless offline request-assembly static prefix stability and schema footprint check.
+
+    Verifies that single-window request assembly keeps byte-identical static prefix
+    (rendered system message + serialized tool schemas, and initial task message
+    across multi-turn request traces when supplied) and audits the UTF-8 byte
+    holding footprint of inline tool definitions before running containers.
+    """
+    resolved_root = (
+        Path(repo_root)
+        if repo_root is not None
+        else Path(__file__).resolve().parents[1]
+    )
+    rust_prompt, rust_ok, rust_reasons = _inspect_rust_worker_prefix_source(resolved_root)
+    reasons: list[str] = []
+    if system_prompt is None and not rust_ok:
+        reasons.extend(rust_reasons)
+
+    registry = tool_registry
+    if registry is None and tool_schemas is None and not turn_requests:
+        registry = _default_worker_tool_registry()
+
+    def _assemble_once() -> tuple[bytes, bytes, list[Mapping[str, Any]]]:
+        if callable(tool_schemas):
+            cur_schemas = list(tool_schemas())
+        elif tool_schemas is not None:
+            cur_schemas = list(tool_schemas)
+        elif registry is not None:
+            cur_schemas = list(registry.get_schemas())
+        else:
+            cur_schemas = []
+
+        if callable(system_prompt):
+            base_sys = str(system_prompt())
+        elif system_prompt is not None:
+            base_sys = str(system_prompt)
+        else:
+            base_sys = str(rust_prompt or "")
+
+        descriptions = registry.render_descriptions().strip() if registry is not None else ""
+        parts = [base_sys.strip()]
+        if descriptions:
+            parts.append(f"## Available Tools\n\n{descriptions}")
+        rendered_sys = "\n\n".join(part for part in parts if part)
+        sys_msg_bytes = _serialize_compact_utf8({"role": "system", "content": rendered_sys})
+        schema_bytes = _serialize_compact_utf8(cur_schemas)
+        return sys_msg_bytes, schema_bytes, cur_schemas
+
+    prefix_stable = True
+    if turn_requests is not None:
+        req_list = list(turn_requests)
+        if not req_list:
+            reasons.append("empty_turn_requests")
+            prefix_stable = False
+            first_sys_bytes = b""
+            first_schema_bytes = b"[]"
+            first_schemas: list[Mapping[str, Any]] = []
+        else:
+            first_msgs = list(req_list[0].get("messages") or [])
+            first_schemas = list(req_list[0].get("tools") or [])
+            has_sys = (
+                bool(first_msgs)
+                and isinstance(first_msgs[0], Mapping)
+                and first_msgs[0].get("role") == "system"
+            )
+            first_sys_bytes = _serialize_compact_utf8(first_msgs[0]) if has_sys else b""
+            if not first_sys_bytes:
+                reasons.append("missing_system_message_in_turn_0")
+                prefix_stable = False
+            has_task = (
+                len(first_msgs) >= 2
+                and isinstance(first_msgs[1], Mapping)
+                and first_msgs[1].get("role") == "user"
+            )
+            first_task_bytes = _serialize_compact_utf8(first_msgs[1]) if has_task else None
+            first_schema_bytes = _serialize_compact_utf8(first_schemas)
+            for turn_idx, req in enumerate(req_list[1:], start=1):
+                msgs = list(req.get("messages") or [])
+                schemas_t = list(req.get("tools") or [])
+                sys_t = _serialize_compact_utf8(msgs[0]) if msgs else b""
+                schema_t = _serialize_compact_utf8(schemas_t)
+                if sys_t != first_sys_bytes:
+                    prefix_stable = False
+                    reasons.append(f"unstable_system_prefix_bytes_at_turn_{turn_idx}")
+                if schema_t != first_schema_bytes:
+                    prefix_stable = False
+                    reasons.append(f"unstable_tool_schema_bytes_at_turn_{turn_idx}")
+                if (
+                    first_task_bytes is not None
+                    and len(msgs) >= 2
+                    and isinstance(msgs[1], Mapping)
+                    and msgs[1].get("role") == "user"
+                    and _serialize_compact_utf8(msgs[1]) != first_task_bytes
+                ):
+                    prefix_stable = False
+                    reasons.append(f"unstable_initial_task_prefix_bytes_at_turn_{turn_idx}")
+    else:
+        rounds = max(2, int(simulated_turns))
+        first_sys_bytes, first_schema_bytes, first_schemas = _assemble_once()
+        for turn_idx in range(1, rounds):
+            next_sys_bytes, next_schema_bytes, _ = _assemble_once()
+            if next_sys_bytes != first_sys_bytes:
+                prefix_stable = False
+                reasons.append(f"unstable_system_prefix_bytes_at_turn_{turn_idx}")
+            if next_schema_bytes != first_schema_bytes:
+                prefix_stable = False
+                reasons.append(f"unstable_tool_schema_bytes_at_turn_{turn_idx}")
+
+    schemas_valid, per_tool_bytes, schema_reasons = _validate_openai_tool_schemas(first_schemas)
+    reasons.extend(schema_reasons)
+
+    sys_byte_len = len(first_sys_bytes)
+    schema_byte_len = len(first_schema_bytes)
+    total_prefix_bytes = sys_byte_len + schema_byte_len
+    prefix_hash = hashlib.sha256(first_sys_bytes + b"\n" + first_schema_bytes).hexdigest()
+
+    footprint_ok = True
+    if max_tool_schema_bytes is not None and schema_byte_len > max_tool_schema_bytes:
+        footprint_ok = False
+        reasons.append(
+            f"tool_schema_footprint_exceeded:{schema_byte_len}>{max_tool_schema_bytes}"
+        )
+    if max_static_prefix_bytes is not None and total_prefix_bytes > max_static_prefix_bytes:
+        footprint_ok = False
+        reasons.append(
+            f"static_prefix_footprint_exceeded:{total_prefix_bytes}>{max_static_prefix_bytes}"
+        )
+
+    source_ready = rust_ok or system_prompt is not None or turn_requests is not None
+    passed = prefix_stable and schemas_valid and footprint_ok and source_ready
+    return KeylessPreflightResult(
+        passed=passed,
+        prefix_byte_stable=prefix_stable,
+        schemas_valid=schemas_valid,
+        footprint_within_budget=footprint_ok,
+        rust_core_contract_verified=rust_ok,
+        tool_count=len(first_schemas),
+        tool_schemas_utf8_bytes=schema_byte_len,
+        per_tool_schema_bytes=per_tool_bytes,
+        system_prompt_utf8_bytes=sys_byte_len,
+        static_prefix_utf8_bytes=total_prefix_bytes,
+        static_prefix_sha256=prefix_hash,
+        max_tool_schema_bytes=max_tool_schema_bytes,
+        max_static_prefix_bytes=max_static_prefix_bytes,
+        reasons=reasons,
+    )
+
+
+def _validate_diagnostic_slice_size(diagnostic_slice_size: int | None) -> None:
+    if diagnostic_slice_size is None:
+        return
+    if isinstance(diagnostic_slice_size, bool) or not isinstance(diagnostic_slice_size, int):
+        raise TypeError("diagnostic_slice_size must be an integer or None")
+    if diagnostic_slice_size < 0:
+        raise ValueError("diagnostic_slice_size must be >= 0")
+
+
+def select_disjoint_diagnostic_slice(
+    task_ids: Sequence[str],
+    *,
+    holdout_fraction: float = 0.2,
+    holdout_seed: int = 0,
+    diagnostic_slice_size: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """Partition ``task_ids`` into a small held-in diagnostic slice and a disjoint held-out set."""
+    _validate_diagnostic_slice_size(diagnostic_slice_size)
+    held_in, held_out = partition_holdout_tasks(
+        list(task_ids),
+        fraction=holdout_fraction,
+        seed=holdout_seed,
+    )
+    if diagnostic_slice_size is None:
+        diag_slice = list(held_in)
+    elif diagnostic_slice_size == 0:
+        diag_slice = []
+    else:
+        diag_slice = list(islice(held_in, diagnostic_slice_size))
+    return diag_slice, held_out
+
+
+def _execute_task_slice(
+    slice_tasks: list[str],
+    *,
+    slice_runner: Callable[[list[str]], Sequence[Any]] | None,
+    agent_runner: Any,
+    task_instructions: Mapping[str, str] | None,
+    task_contexts: Mapping[str, dict[str, Any]] | None,
+) -> list[Any]:
+    if not slice_tasks:
+        return []
+    if slice_runner is not None:
+        return list(slice_runner(list(slice_tasks)))
+    if agent_runner is None:
+        raise ValueError(
+            "Either slice_runner or agent_runner must be provided to execute validation tasks"
+        )
+    instructions = task_instructions or {}
+    contexts = task_contexts or {}
+    outputs: list[Any] = []
+    for tid in slice_tasks:
+        ctx = dict(contexts.get(tid) or {"task_id": tid})
+        ctx.setdefault("task_id", tid)
+        outputs.append(agent_runner.run(str(instructions.get(tid) or ""), ctx))
+    return outputs
+
+
+def _evaluate_stage_trials(
+    stage_name: str,
+    candidate_trials: Sequence[Any],
+    *,
+    baseline_trials: Sequence[Any] | None,
+    gate: NonInferiorityGateConfig | None,
+    token_weights: Any,
+    rate_card: Any,
+    min_quality: float,
+    require_efficiency_promotion: bool,
+) -> tuple[bool, CandidatePromotionDecision | None, list[str]]:
+    if baseline_trials is not None:
+        decision = evaluate_candidate_promotion(
+            baseline_trials=baseline_trials,
+            candidate_trials=candidate_trials,
+            gate=gate,
+            token_weights=token_weights,
+            rate_card=rate_card,
+        )
+        if require_efficiency_promotion:
+            ok = decision.promoted
+        else:
+            ok = decision.non_inferiority_passed and (
+                decision.promoted
+                or decision.classification.value == "cost_quality_tradeoff"
+                or (
+                    decision.baseline_cost is not None
+                    and decision.candidate_cost is not None
+                    and decision.candidate_cost <= decision.baseline_cost + 1e-12
+                    and decision.quality_delta >= -1e-12
+                )
+            )
+        reasons = (
+            []
+            if ok
+            else [f"{stage_name}_rejected:{decision.classification.value}", *decision.reasons]
+        )
+        return ok, decision, reasons
+
+    metrics = compute_ratio_of_totals_efficiency(
+        candidate_trials,
+        token_weights=token_weights,
+        rate_card=rate_card,
+    )
+    if metrics.scheduled_runs == 0:
+        return False, None, [f"{stage_name}_empty_scheduled_runs"]
+    if metrics.suite_quality + 1e-12 < min_quality:
+        return (
+            False,
+            None,
+            [f"{stage_name}_quality_below_minimum:{metrics.suite_quality:.4f}<{min_quality:.4f}"],
+        )
+    return True, None, []
+
+
+def run_two_speed_validation_funnel(
+    *,
+    all_task_ids: Sequence[str] | None = None,
+    diagnostic_slice_tasks: Sequence[str] | None = None,
+    held_out_tasks: Sequence[str] | None = None,
+    diagnostic_slice_size: int | None = None,
+    holdout_fraction: float = 0.2,
+    holdout_seed: int = 0,
+    diagnostic_runner: Callable[[list[str]], Sequence[Any]] | None = None,
+    held_out_runner: Callable[[list[str]], Sequence[Any]] | None = None,
+    agent_runner: Any = None,
+    task_instructions: Mapping[str, str] | None = None,
+    task_contexts: Mapping[str, dict[str, Any]] | None = None,
+    diagnostic_baseline_trials: Sequence[Any] | None = None,
+    held_out_baseline_trials: Sequence[Any] | None = None,
+    non_inferiority_gate: NonInferiorityGateConfig | None = None,
+    token_weights: Any = None,
+    rate_card: Any = None,
+    min_diagnostic_quality: float = 1.0,
+    min_holdout_quality: float = 1.0,
+    require_efficiency_on_slice: bool = False,
+    require_efficiency_on_holdout: bool = False,
+    preflight_kwargs: Mapping[str, Any] | None = None,
+) -> TwoSpeedFunnelResult:
+    """Run two-speed candidate validation funnel before held-out Harbor promotion.
+
+    1. Verify diagnostic slice and held-out Harbor split are disjoint (via ``regression_split.py``).
+    2. Run keyless static request-prefix byte stability and inline tool schema footprint audit.
+    3. Run small diagnostic-slice gate; short-circuit before Harbor holdout on failure.
+    4. Run disjoint held-out Harbor evaluation.
+    """
+    _validate_diagnostic_slice_size(diagnostic_slice_size)
+    if diagnostic_slice_tasks is not None and held_out_tasks is not None:
+        diag_list = list(diagnostic_slice_tasks)
+        holdout_list = list(held_out_tasks)
+    elif all_task_ids is not None:
+        auto_diag, auto_holdout = select_disjoint_diagnostic_slice(
+            all_task_ids,
+            holdout_fraction=holdout_fraction,
+            holdout_seed=holdout_seed,
+            diagnostic_slice_size=diagnostic_slice_size,
+        )
+        diag_list = (
+            list(diagnostic_slice_tasks) if diagnostic_slice_tasks is not None else auto_diag
+        )
+        holdout_list = list(held_out_tasks) if held_out_tasks is not None else auto_holdout
+    else:
+        diag_list = list(diagnostic_slice_tasks or [])
+        holdout_list = list(held_out_tasks or [])
+
+    overlap = sorted(set(diag_list) & set(holdout_list))
+    holdout_contaminated = (
+        sorted(
+            t for t in set(diag_list)
+            if is_holdout_task(t, fraction=holdout_fraction, seed=holdout_seed)
+        )
+        if holdout_fraction > 0
+        else []
+    )
+    if overlap or holdout_contaminated:
+        disjoint_reasons: list[str] = []
+        if overlap:
+            disjoint_reasons.append("diagnostic_slice_overlaps_holdout:" + ",".join(overlap))
+        if holdout_contaminated:
+            disjoint_reasons.append(
+                "diagnostic_slice_contains_holdout_task:" + ",".join(holdout_contaminated)
+            )
+        return TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="disjointness_check",
+            preflight=None,
+            diagnostic_slice_tasks=diag_list,
+            held_out_tasks=holdout_list,
+            diagnostic_slice_ran=False,
+            held_out_ran=False,
+            reasons=disjoint_reasons,
+        )
+
+    preflight = audit_worker_request_preflight(**dict(preflight_kwargs or {}))
+    if not preflight.passed:
+        return TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="keyless_preflight",
+            preflight=preflight,
+            diagnostic_slice_tasks=diag_list,
+            held_out_tasks=holdout_list,
+            diagnostic_slice_ran=False,
+            held_out_ran=False,
+            reasons=["keyless_preflight_failed", *preflight.reasons],
+        )
+
+    if not diag_list:
+        return TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="diagnostic_slice",
+            preflight=preflight,
+            diagnostic_slice_tasks=diag_list,
+            held_out_tasks=holdout_list,
+            diagnostic_slice_ran=False,
+            held_out_ran=False,
+            reasons=["empty_diagnostic_slice"],
+        )
+
+    diag_trials = _execute_task_slice(
+        diag_list,
+        slice_runner=diagnostic_runner,
+        agent_runner=agent_runner,
+        task_instructions=task_instructions,
+        task_contexts=task_contexts,
+    )
+    diag_ok, diag_decision, diag_reasons = _evaluate_stage_trials(
+        "diagnostic_slice",
+        diag_trials,
+        baseline_trials=diagnostic_baseline_trials,
+        gate=non_inferiority_gate,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        min_quality=min_diagnostic_quality,
+        require_efficiency_promotion=require_efficiency_on_slice,
+    )
+    if not diag_ok:
+        return TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="diagnostic_slice",
+            preflight=preflight,
+            diagnostic_slice_tasks=diag_list,
+            held_out_tasks=holdout_list,
+            diagnostic_slice_ran=True,
+            held_out_ran=False,
+            diagnostic_trials=diag_trials,
+            diagnostic_decision=diag_decision,
+            reasons=diag_reasons,
+        )
+
+    if not holdout_list:
+        return TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="held_out_harbor",
+            preflight=preflight,
+            diagnostic_slice_tasks=diag_list,
+            held_out_tasks=holdout_list,
+            diagnostic_slice_ran=True,
+            held_out_ran=False,
+            diagnostic_trials=diag_trials,
+            diagnostic_decision=diag_decision,
+            reasons=["empty_held_out_split"],
+        )
+
+    holdout_trials = _execute_task_slice(
+        holdout_list,
+        slice_runner=held_out_runner,
+        agent_runner=agent_runner,
+        task_instructions=task_instructions,
+        task_contexts=task_contexts,
+    )
+    holdout_ok, holdout_decision, holdout_reasons = _evaluate_stage_trials(
+        "held_out_harbor",
+        holdout_trials,
+        baseline_trials=held_out_baseline_trials,
+        gate=non_inferiority_gate,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        min_quality=min_holdout_quality,
+        require_efficiency_promotion=require_efficiency_on_holdout,
+    )
+    return TwoSpeedFunnelResult(
+        promoted=holdout_ok,
+        stopped_at_stage="completed" if holdout_ok else "held_out_harbor",
+        preflight=preflight,
+        diagnostic_slice_tasks=diag_list,
+        held_out_tasks=holdout_list,
+        diagnostic_slice_ran=True,
+        held_out_ran=True,
+        diagnostic_trials=diag_trials,
+        held_out_trials=holdout_trials,
+        diagnostic_decision=diag_decision,
+        held_out_decision=holdout_decision,
+        reasons=holdout_reasons,
+    )
 
 
 def _trial_is_infrastructure_failure(trial: TrialResult) -> bool:
