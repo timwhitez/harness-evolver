@@ -949,6 +949,7 @@ class HarborRunner:
         unique_all_trials, _, _ = self._deduplicate_trial_results(
             [r for r in trial_results if isinstance(r, dict)]
         )
+        status_counts = self._job_status_counts(job_result, unique_all_trials)
         raw_task_attempts = [
             result
             for result in trial_results

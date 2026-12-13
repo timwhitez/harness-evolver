@@ -1197,11 +1197,16 @@ def main() -> int:
             or frontier_regression.get("rollback_applied")
             or (change_evaluation and change_evaluation.get("rollback_applied"))
         )
-        if regression_plan["post"]["enabled"] and _summary_has_accepted_codex_update(summary):
-            accepted_rollback_target = _accepted_codex_update_summary(
+        accepted_rollback_target = (
+            _accepted_codex_update_summary(
                 summary,
                 diff_path=codex_update_diff_path,
             )
+            if _summary_has_accepted_codex_update(summary)
+            else None
+        )
+        post_regression_ran_and_passed = False
+        if regression_plan["post"]["enabled"] and _summary_has_accepted_codex_update(summary):
             post_receipt_path: Path | None = None
             post_argv = list(regression_plan["post"]["argv"])
             if regression_lane == "full":
@@ -1341,57 +1346,6 @@ def main() -> int:
                         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
                         continue
                     return holdout_result.returncode
-            if getattr(args, "two_speed_validation", False):
-                two_speed_outcome = _run_campaign_two_speed_validation(
-                    loop=loop,
-                    memory=memory,
-                    campaign_state=campaign_state,
-                    memory_path=memory_path,
-                    campaign_id=args.campaign_id,
-                    summary=summary,
-                    all_task_ids=campaign_tasks,
-                    agent_runner=runner,
-                    model_scope=agent_model_scope,
-                    allowed_baseline_trial_ids=pre_post_regression_trial_ids,
-                    dataset_path=args.path if not args.dataset else None,
-                    diagnostic_slice_size=getattr(
-                        args,
-                        "two_speed_diagnostic_slice_size",
-                        None,
-                    ),
-                    require_efficiency=bool(
-                        getattr(args, "two_speed_require_efficiency", False)
-                    ),
-                    holdout_fraction=float(
-                        regression_plan.get("holdout_fraction") or 0.2
-                    ),
-                    holdout_seed=int(regression_plan.get("holdout_seed") or 0),
-                )
-                if not two_speed_outcome.get("promoted"):
-                    recovered = _recover_from_codex_validation_failure(
-                        loop,
-                        memory,
-                        campaign_state,
-                        memory_path,
-                        args.campaign_id,
-                        accepted_rollback_target,
-                        status=1,
-                        failure_marker="codex_update:rolled_back_two_speed_validation_gate",
-                        reason=(
-                            "two-speed validation funnel rejected candidate at stage "
-                            f"{two_speed_outcome.get('stopped_at_stage')}: "
-                            + "; ".join(two_speed_outcome.get("reasons") or [])
-                        ),
-                    )
-                    if recovered:
-                        _mark_codex_update_rolled_back(
-                            summary,
-                            "codex_update:rolled_back_two_speed_validation_gate",
-                        )
-                        last_codex_update_summary = None
-                        _write_campaign_state(memory_path, args.campaign_id, campaign_state)
-                        continue
-                    return 1
             post_results = [post_result]
             post_receipts = [post_receipt_path]
             if holdout_result is not None:
@@ -1404,7 +1358,7 @@ def main() -> int:
                 memory=memory,
                 model_scope=agent_model_scope,
             )
-            _mark_pending_regression_snapshots_stable(memory, summary)
+            post_regression_ran_and_passed = True
         elif (
             not iteration_mutated_worktree
             and pre_full_regression_proof is not None
@@ -1445,6 +1399,63 @@ def main() -> int:
                     memory=memory,
                     model_scope=agent_model_scope,
                 )
+        if (
+            getattr(args, "two_speed_validation", False)
+            and _summary_has_accepted_codex_update(summary)
+        ):
+            two_speed_outcome = _run_campaign_two_speed_validation(
+                loop=loop,
+                memory=memory,
+                campaign_state=campaign_state,
+                memory_path=memory_path,
+                campaign_id=args.campaign_id,
+                summary=summary,
+                all_task_ids=campaign_tasks,
+                agent_runner=runner,
+                model_scope=agent_model_scope,
+                allowed_baseline_trial_ids=pre_post_regression_trial_ids,
+                dataset_path=args.path if not args.dataset else None,
+                diagnostic_slice_size=getattr(
+                    args,
+                    "two_speed_diagnostic_slice_size",
+                    None,
+                ),
+                require_efficiency=bool(
+                    getattr(args, "two_speed_require_efficiency", False)
+                ),
+                holdout_fraction=float(
+                    regression_plan.get("holdout_fraction") or 0.2
+                ),
+                holdout_seed=int(regression_plan.get("holdout_seed") or 0),
+            )
+            if not two_speed_outcome.get("promoted"):
+                post_regression_passed = False
+                recovered = _recover_from_codex_validation_failure(
+                    loop,
+                    memory,
+                    campaign_state,
+                    memory_path,
+                    args.campaign_id,
+                    accepted_rollback_target,
+                    status=1,
+                    failure_marker="codex_update:rolled_back_two_speed_validation_gate",
+                    reason=(
+                        "two-speed validation funnel rejected candidate at stage "
+                        f"{two_speed_outcome.get('stopped_at_stage')}: "
+                        + "; ".join(two_speed_outcome.get("reasons") or [])
+                    ),
+                )
+                if recovered:
+                    _mark_codex_update_rolled_back(
+                        summary,
+                        "codex_update:rolled_back_two_speed_validation_gate",
+                    )
+                    last_codex_update_summary = None
+                    _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                    continue
+                return 1
+        if post_regression_ran_and_passed:
+            _mark_pending_regression_snapshots_stable(memory, summary)
         if _summary_has_accepted_codex_update(summary):
             last_codex_update_summary = _accepted_codex_update_summary(
                 summary,
@@ -9704,6 +9715,7 @@ def _accepted_codex_update_summary(summary: Any, *, diff_path: str = "") -> Any:
             "overall_score": float(getattr(summary, "overall_score", 0.0) or 0.0),
             "codex_update_diff_path": str(diff_path),
             "codex_update_packet_id": _codex_packet_id_from_diff_path(diff_path),
+            "_source_summary": summary,
         },
     )()
 
@@ -9832,8 +9844,29 @@ def _recover_from_codex_validation_failure(
     )
     if rolled_back:
         _mark_codex_update_rolled_back(summary, failure_marker)
-        if hasattr(memory, "record_summary") and hasattr(summary, "model_dump_json"):
-            memory.record_summary(summary)
+        source_summary = getattr(summary, "_source_summary", None)
+        if source_summary is not None and source_summary is not summary:
+            _mark_codex_update_rolled_back(source_summary, failure_marker)
+        if hasattr(memory, "record_summary"):
+            persist_target = None
+            if hasattr(summary, "model_dump_json"):
+                persist_target = summary
+            elif source_summary is not None and hasattr(
+                source_summary, "model_dump_json"
+            ):
+                persist_target = source_summary
+            elif hasattr(memory, "get_summary") and getattr(summary, "summary_id", ""):
+                try:
+                    loaded_summary = memory.get_summary(str(summary.summary_id))
+                except (FileNotFoundError, OSError, ValueError):
+                    loaded_summary = None
+                if loaded_summary is not None and hasattr(
+                    loaded_summary, "model_dump_json"
+                ):
+                    _mark_codex_update_rolled_back(loaded_summary, failure_marker)
+                    persist_target = loaded_summary
+            if persist_target is not None:
+                memory.record_summary(persist_target)
         _record_campaign_summary(campaign_state, summary)
         _clear_last_accepted_codex_update(campaign_state)
     _record_codex_validation_failure(
