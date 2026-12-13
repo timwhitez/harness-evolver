@@ -61,13 +61,17 @@ class HarborRunner(_base.HarborRunner):
             source = "trial_subdirs_without_top_level"
 
         trial_results = self._load_trial_results_from_subdirs(job_path)
-        matching = [
+        unique_all_trials, _, _ = self._deduplicate_trial_results(
+            [r for r in trial_results if isinstance(r, dict)]
+        )
+        raw_matching = [
             result
             for result in trial_results
             if isinstance(result, dict)
             and self._trial_result_matches_task(result, task_id)
         ]
-        if len(matching) <= 1:
+        matching, dup_deduped, dup_conflicts = self._deduplicate_trial_results(raw_matching)
+        if len(matching) <= 1 and not dup_conflicts:
             # Keep inherited evidence/status decisions; enrich only the Worker
             # observation when one surviving artifact has an exact identity.
             result = super().parse_job_dir(
@@ -83,10 +87,14 @@ class HarborRunner(_base.HarborRunner):
             if len(exact) == 1:
                 result.metadata.update(harbor_worker_metrics(exact[0]))
                 result.turn_count = result.metadata["turn_count"]
+                if "token_usage_observation" not in result.metadata:
+                    result.metadata["token_usage_observation"] = self._token_usage_observation(
+                        exact[0]
+                    )
             return result
 
         ordered_raw = sorted(matching, key=self._attempt_sort_key)
-        status_counts = self._job_status_counts({}, trial_results)
+        status_counts = self._job_status_counts({}, unique_all_trials)
         attempts = [
             self._normalize_subdir_attempt(
                 raw_attempt=raw_attempt,
@@ -98,7 +106,7 @@ class HarborRunner(_base.HarborRunner):
                 stderr=stderr,
                 wall_time=wall_time,
                 agent_config=agent_config,
-                total_result_count=len(trial_results),
+                total_result_count=len(unique_all_trials),
                 status_counts=status_counts,
             )
             for raw_attempt in ordered_raw
@@ -109,13 +117,17 @@ class HarborRunner(_base.HarborRunner):
             job_path=job_path,
             task_id=task_id,
             result_path=result_path,
-            total_result_count=len(trial_results),
+            total_result_count=len(unique_all_trials),
             status_counts=status_counts,
             returncode=returncode,
             stdout=stdout,
             stderr=stderr,
             wall_time=wall_time,
             agent_config=agent_config,
+            job_result=None,
+            unique_all_trials=unique_all_trials,
+            duplicate_deduped=dup_deduped,
+            duplicate_conflicts=dup_conflicts,
         )
         aggregate.metadata.update(
             {
@@ -144,13 +156,30 @@ class HarborRunner(_base.HarborRunner):
     ) -> _base.TrialResult:
         """Normalize one raw attempt using the inherited parser helper contract."""
 
-        score, verifier_output, verifier_logs = self._score_from_harbor_trial(
+        (
+            score,
+            verified,
+            verifier_output,
+            verifier_logs,
+            invalid_reward_reason,
+        ) = self._parse_harbor_verifier_result(
             raw_attempt,
             job_path,
         )
         exception = raw_attempt.get("exception_info")
-        verified = raw_attempt.get("verifier_result") is not None
-        status = self._status_from_harbor(score, verified, exception, returncode)
+        model_conflict_reason = self._model_identity_conflict_reason(
+            agent_config,
+            raw_attempt,
+        )
+        if invalid_reward_reason:
+            verified = False
+            score = 0.0
+            status = _base.TrialStatus.ERROR
+        elif model_conflict_reason:
+            verified = False
+            status = _base.TrialStatus.ERROR
+        else:
+            status = self._status_from_harbor(score, verified, exception, returncode)
         trial_name = str(raw_attempt.get("trial_name") or job_path.name)
         task_name = str(raw_attempt.get("task_name") or task_id)
         trial_dir = job_path / trial_name
@@ -160,6 +189,10 @@ class HarborRunner(_base.HarborRunner):
         trial_metrics = self._trial_metrics(raw_attempt, token_usage)
 
         errors: list[str] = []
+        if invalid_reward_reason:
+            errors.append(invalid_reward_reason)
+        if model_conflict_reason:
+            errors.append(model_conflict_reason)
         if stderr:
             errors.append(stderr)
         if exception:
@@ -210,7 +243,15 @@ class HarborRunner(_base.HarborRunner):
             "agent_info": raw_attempt.get("agent_info"),
             "model_config": self._model_config_metadata(agent_config, raw_attempt),
             "task_metadata": self._task_metadata(raw_attempt),
-            "raw_rewards": (raw_attempt.get("verifier_result") or {}).get("rewards"),
+            "raw_rewards": (
+                raw_attempt.get("verifier_result").get("rewards")
+                if isinstance(raw_attempt.get("verifier_result"), dict)
+                else None
+            ),
+            "invalid_verifier_reward": bool(invalid_reward_reason),
+            "invalid_verifier_reward_reason": invalid_reward_reason,
+            "model_identity_conflict": bool(model_conflict_reason),
+            "model_identity_conflict_reason": model_conflict_reason,
             "verifier_logs": verifier_logs,
             "verifier_infra_error": verifier_infra_error,
             "agent_exception_type": (
@@ -227,6 +268,7 @@ class HarborRunner(_base.HarborRunner):
             "timeout_phase": timeout_phase,
             "attempts_observed_for_task": 1,
             "trial_metrics": trial_metrics,
+            "token_usage_observation": self._token_usage_observation(raw_attempt),
             "normalized_from_subdirectory_result": True,
         }
         metadata.update(

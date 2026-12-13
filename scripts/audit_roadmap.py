@@ -428,7 +428,7 @@ def _check_secret_hygiene(repo_root: Path) -> ChecklistItem:
         "docs",
         ".env.example",
     ]
-    raw_key_pattern = re.compile(r"sk-[A-Za-z0-9]{16,}")
+    raw_key_pattern = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]{16,}")
     hits: list[str] = []
     for rel in scanned:
         path = repo_root / rel

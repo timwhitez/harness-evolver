@@ -15,8 +15,10 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shlex
 import time
+from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -76,7 +78,14 @@ TERMINAL_ENVIRONMENT_UNAVAILABLE_PATTERNS = (
 )
 
 
-def _terminal_environment_unavailable_text(output: str, error: str) -> str:
+def _terminal_environment_unavailable_text(
+    output: str,
+    error: str,
+    *,
+    return_code: int | None = None,
+) -> str:
+    if return_code == 0:
+        return ""
     text = "\n".join(part for part in [error, output] if part)
     lowered = text.lower()
     if not any(pattern in lowered for pattern in TERMINAL_ENVIRONMENT_UNAVAILABLE_PATTERNS):
@@ -90,6 +99,113 @@ def _terminal_environment_unavailable_text(output: str, error: str) -> str:
         "environment evidence for Harbor/outer-loop handling; do not retry the "
         f"same tool calls in this dead service. First observation: {first_line[:500]}"
     )
+
+
+_PREVIOUS_ERROR_HIDDEN_VERIFIER_RE = re.compile(
+    r"(?i)(?:^|\b)(?:"
+    r"/tests(?:/|\b)|/solutions?(?:/|\b)|terminal[-_]?bench[-_]?tasks|"
+    r"terminal[-_]?bench/[^\s;]+/(?:tests|solutions?|task\.toml)|"
+    r"verifier_output|reward\.txt|test_outputs\.py|tests/test\.sh|"
+    r"pytest\s+/tests"
+    r")"
+)
+_PREVIOUS_ERROR_HOST_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])/(?:root|home|Users|tmp|var|etc|opt|srv|private|host)/[^\s;,'\"<>)}\]]+|"
+    r"(?<![A-Za-z0-9_/])(?:\.{0,2}/)?(?:trials/(?:runs|summaries|analysis|diffs|regressions|goals|submissions|memory|cache)|jobs)/[^\s;,'\"<>)}\]]+|"
+    r"[A-Za-z]:\\[^\s;,'\"<>)}\]]+)"
+)
+_PREVIOUS_ERROR_SECRET_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}|"
+    r"bearer\s+[A-Za-z0-9._~+/-]{8,}|"
+    r"\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password)\s*[:=]\s*[^\s;,]+)",
+    re.IGNORECASE,
+)
+_PREVIOUS_ERROR_LESSON_TASK_RE = re.compile(
+    r"^Historical analysis lesson from [^\s:]+ for ([^:\s;]+)\s*:"
+)
+
+
+def sanitize_worker_previous_errors(
+    raw_entries: Any,
+    *,
+    task_id: str = "",
+    max_items: int = 6,
+    max_chars_per_item: int = 500,
+    max_total_chars: int = 2400,
+) -> list[str]:
+    """Filter and bound same-task previous errors/lessons for Worker context.
+
+    Drops hidden verifier content and other-task analysis lessons, redacts host
+    filesystem paths and credential-like tokens, and bounds injected text length.
+    """
+    if raw_entries is None:
+        return []
+    entries: list[Any]
+    if isinstance(raw_entries, str):
+        text = raw_entries.strip()
+        if not text:
+            return []
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError:
+            entries = [text]
+        else:
+            entries = decoded if isinstance(decoded, list) else [decoded]
+    elif isinstance(raw_entries, (list, tuple)):
+        entries = list(raw_entries)
+    else:
+        return []
+
+    expected_task = str(task_id or "").strip()
+    sanitized: list[str] = []
+    seen: set[str] = set()
+    total_chars = 0
+
+    for item in entries:
+        raw_text = str(item or "").strip()
+        if not raw_text:
+            continue
+        lesson_match = _PREVIOUS_ERROR_LESSON_TASK_RE.match(raw_text)
+        if lesson_match and expected_task:
+            lesson_task = lesson_match.group(1).strip()
+            if lesson_task and lesson_task != expected_task:
+                continue
+
+        # Filter out verifier_failure clauses and hidden-verifier lines/clauses.
+        kept_clauses: list[str] = []
+        for clause in raw_text.split(";"):
+            cleaned_clause = " ".join(clause.split()).strip()
+            if not cleaned_clause:
+                continue
+            if cleaned_clause.lower().startswith("verifier_failure="):
+                continue
+            if _PREVIOUS_ERROR_HIDDEN_VERIFIER_RE.search(cleaned_clause):
+                continue
+            cleaned_clause = _PREVIOUS_ERROR_SECRET_RE.sub("[REDACTED]", cleaned_clause)
+            cleaned_clause = _PREVIOUS_ERROR_HOST_PATH_RE.sub(
+                "[host-path-redacted]",
+                cleaned_clause,
+            )
+            kept_clauses.append(cleaned_clause)
+        if not kept_clauses:
+            continue
+
+        candidate = "; ".join(kept_clauses)
+        if len(candidate) > max_chars_per_item:
+            candidate = candidate[: max_chars_per_item - 3].rstrip() + "..."
+        if candidate in seen:
+            continue
+        if total_chars + len(candidate) > max_total_chars:
+            remaining = max_total_chars - total_chars
+            if remaining < 32:
+                break
+            candidate = candidate[: remaining - 3].rstrip() + "..."
+        seen.add(candidate)
+        sanitized.append(candidate)
+        total_chars += len(candidate)
+        if len(sanitized) >= max_items:
+            break
+    return sanitized
 
 
 def _terminal_environment_marker(output: str, error: str) -> str:
@@ -234,7 +350,11 @@ class HarborEnvironmentTool(ToolDef):
     ) -> ToolResult:
         output = result.stdout or default_output
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -298,7 +418,11 @@ class HarborEnvironmentTool(ToolDef):
         )
         output = result.stdout or ""
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -345,7 +469,11 @@ class HarborEnvironmentTool(ToolDef):
         )
         output = result.stdout or ""
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -583,7 +711,11 @@ class HarborShellTool(HarborEnvironmentTool):
         output = result.stdout or ""
         if result.stderr:
             output = f"{output}\n[stderr]\n{result.stderr}" if output else result.stderr
-        unavailable = _terminal_environment_unavailable_text(output, "")
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            "",
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=self._annotate_output(output, timeout_note),
@@ -872,7 +1004,11 @@ class HarborFileReadTool(HarborEnvironmentTool):
         )
         output = result.stdout or ""
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -916,7 +1052,11 @@ class HarborFileReadTool(HarborEnvironmentTool):
         )
         output = result.stdout or ""
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -1213,7 +1353,11 @@ class HarborFileEditTool(HarborEnvironmentTool):
         )
         output = result.stdout or ""
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -1392,7 +1536,11 @@ class HarborGlobTool(HarborEnvironmentTool):
         result = self._exec(command, env={"HL_ROOT": path, "HL_PATTERN": pattern})
         output = result.stdout or ""
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -1429,7 +1577,11 @@ class HarborGlobTool(HarborEnvironmentTool):
         )
         output = result.stdout or "(no matches)"
         error = result.stderr or ("" if result.return_code == 0 else f"exit code: {result.return_code}")
-        unavailable = _terminal_environment_unavailable_text(output, error)
+        unavailable = _terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _terminal_environment_unavailable_result(
                 output=output,
@@ -1456,6 +1608,7 @@ class HLWorkerHarborAgent(BaseAgent):
         logs_dir: Path,
         model_name: str | None = None,
         provider: str | None = None,
+        api: str | None = None,
         base_url: str | None = None,
         api_key_env: str | None = None,
         reasoning_effort: str | None = None,
@@ -1470,10 +1623,12 @@ class HLWorkerHarborAgent(BaseAgent):
         harness_config: str | None = None,
         goal_path: str | None = None,
         memory_path: str | None = None,
+        previous_errors: list[str] | str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         self.provider = provider
+        self.api = str(api).strip() if api is not None and str(api).strip() else None
         self.base_url = base_url
         self.api_key_env = api_key_env or os.environ.get("HL_WORKER_API_KEY_ENV")
         self.reasoning_effort = reasoning_effort
@@ -1491,6 +1646,7 @@ class HLWorkerHarborAgent(BaseAgent):
         self.harness_config = harness_config
         self.goal_path = goal_path
         self.memory_path = memory_path
+        self.previous_errors = previous_errors
         self._trajectory_lock = Lock()
         self._active_run_id: str | None = None
 
@@ -1519,8 +1675,9 @@ class HLWorkerHarborAgent(BaseAgent):
         run_id = uuid4().hex
         live_trajectory_path = self._reset_live_trajectory(run_id)
         agent.trajectory_event_sink = self._live_trajectory_sink(live_trajectory_path, run_id)
-        task_context = {
-            "task_id": getattr(environment, "environment_name", "unknown"),
+        task_id_value = getattr(environment, "environment_name", "unknown")
+        task_context: dict[str, Any] = {
+            "task_id": task_id_value,
             "domain": "unknown",
             "difficulty": "unknown",
             "environment_context": "Harbor TerminalBench task environment",
@@ -1529,6 +1686,12 @@ class HLWorkerHarborAgent(BaseAgent):
             "goal_path": self.goal_path,
             "memory_path": self.memory_path,
         }
+        sanitized_previous = sanitize_worker_previous_errors(
+            self.previous_errors,
+            task_id=str(task_id_value or ""),
+        )
+        if sanitized_previous:
+            task_context["previous_errors"] = sanitized_previous
 
         worker_task = asyncio.create_task(
             asyncio.to_thread(agent.run, instruction, task_context)
@@ -1648,6 +1811,7 @@ class HLWorkerHarborAgent(BaseAgent):
 
         role_config = RoleModelConfig(
             provider=self.provider,
+            api=self.api,
             base_url=self.base_url,
             api_key_env=self.api_key_env,
             model=self.model_name or config.model,
@@ -1716,12 +1880,256 @@ class HLWorkerHarborAgent(BaseAgent):
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         events = trajectory or tool_calls
         path = self.logs_dir / "trajectory.jsonl"
-        path.write_text("\n".join(json.dumps(event) for event in events))
+        path.write_text(
+            "\n".join(json.dumps(event) for event in events),
+            encoding="utf-8",
+        )
+        atif_document = self._build_atif_trajectory(tool_calls, trajectory)
+        atif_path = self.logs_dir / "trajectory.json"
+        atif_path.write_text(
+            json.dumps(atif_document, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def _build_atif_trajectory(
+        self,
+        tool_calls: list[dict[str, Any]],
+        trajectory: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Build a complete standalone ATIF-v1.4 document from native Worker events."""
+        raw_events = [
+            event for event in (trajectory or tool_calls or []) if isinstance(event, dict)
+        ]
+        agent_info: dict[str, Any] = {
+            "name": self.name(),
+            "version": self.version(),
+        }
+        if self.model_name:
+            agent_info["model_name"] = str(self.model_name)
+
+        session_id = str(
+            getattr(self, "_active_run_id", None)
+            or self.logs_dir.parent.name
+            or f"hl-worker-{uuid4().hex}"
+        )
+        steps: list[dict[str, Any]] = []
+
+        def _valid_iso_timestamp(value: Any) -> str | None:
+            if not isinstance(value, str) or not value.strip():
+                return None
+            candidate = value.strip()
+            try:
+                datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            return candidate
+
+        def _normalize_arguments(event: dict[str, Any]) -> dict[str, Any]:
+            for key in ("arguments", "args", "parameters", "input"):
+                val = event.get(key)
+                if isinstance(val, dict):
+                    return dict(val)
+                if isinstance(val, str) and val.strip():
+                    try:
+                        parsed = json.loads(val)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except json.JSONDecodeError:
+                        return {"raw": val}
+            if "command" in event:
+                return {"command": event.get("command")}
+            return {}
+
+        def _result_content(event: dict[str, Any]) -> str | None:
+            parts: list[str] = []
+            for key in ("output", "result", "content", "stdout"):
+                val = event.get(key)
+                if val is not None and str(val) != "":
+                    parts.append(str(val))
+                    break
+            err = event.get("error") or event.get("stderr")
+            if err is not None and str(err) != "":
+                parts.append(f"error: {err}")
+            if not parts and "success" in event:
+                parts.append("success" if event.get("success") else "failed")
+            return "\n".join(parts) if parts else None
+
+        for idx, event in enumerate(raw_events):
+            event_type = str(event.get("type") or "").strip().lower()
+            ts = _valid_iso_timestamp(event.get("timestamp"))
+            is_tool_event = (
+                event_type == "tool_call"
+                or (not event_type and ("tool" in event or "function_name" in event or "name" in event))
+            )
+            if is_tool_event:
+                step_id = len(steps) + 1
+                fn_name = str(
+                    event.get("tool")
+                    or event.get("function_name")
+                    or event.get("name")
+                    or "unknown_tool"
+                )
+                tc_id = str(
+                    event.get("tool_call_id")
+                    or event.get("call_id")
+                    or event.get("id")
+                    or f"call_{step_id}_{idx + 1}"
+                )
+                args = _normalize_arguments(event)
+                step: dict[str, Any] = {
+                    "step_id": step_id,
+                    "source": "agent",
+                    "message": str(event.get("message") or f"tool_call:{fn_name}"),
+                    "tool_calls": [
+                        {
+                            "tool_call_id": tc_id,
+                            "function_name": fn_name,
+                            "arguments": args,
+                        }
+                    ],
+                }
+                if ts is not None:
+                    step["timestamp"] = ts
+                obs_text = _result_content(event)
+                if obs_text is not None:
+                    step["observation"] = {
+                        "results": [
+                            {
+                                "source_call_id": tc_id,
+                                "content": obs_text,
+                            }
+                        ]
+                    }
+                extra: dict[str, Any] = {"event_type": event_type or "tool_call"}
+                if "success" in event:
+                    extra["success"] = bool(event.get("success"))
+                if isinstance(event.get("turn"), int):
+                    extra["turn"] = event["turn"]
+                step["extra"] = extra
+                steps.append(step)
+                continue
+
+            if event_type == "tool_result":
+                obs_text = _result_content(event) or ""
+                target_call_id = str(
+                    event.get("tool_call_id") or event.get("call_id") or ""
+                ).strip()
+                attached = False
+                if steps and steps[-1].get("source") == "agent" and steps[-1].get("tool_calls"):
+                    prev_ids = [
+                        str(tc.get("tool_call_id") or "")
+                        for tc in steps[-1]["tool_calls"]
+                    ]
+                    matched_id = (
+                        target_call_id
+                        if target_call_id and target_call_id in prev_ids
+                        else (prev_ids[-1] if not target_call_id and prev_ids else None)
+                    )
+                    if matched_id is not None:
+                        obs = steps[-1].setdefault("observation", {"results": []})
+                        obs["results"].append(
+                            {
+                                "source_call_id": matched_id,
+                                "content": obs_text,
+                            }
+                        )
+                        attached = True
+                if not attached:
+                    step_id = len(steps) + 1
+                    fn_name = str(event.get("tool") or event.get("name") or "tool")
+                    step = {
+                        "step_id": step_id,
+                        "source": "system",
+                        "message": f"tool_result:{fn_name}",
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": None,
+                                    "content": obs_text,
+                                }
+                            ]
+                        },
+                        "extra": {"event_type": "tool_result"},
+                    }
+                    if ts is not None:
+                        step["timestamp"] = ts
+                    steps.append(step)
+                continue
+
+            if event_type in {"assistant_message", "assistant_text", "assistant"}:
+                step_id = len(steps) + 1
+                msg = str(event.get("content") or event.get("message") or "")
+                step = {
+                    "step_id": step_id,
+                    "source": "agent",
+                    "message": msg,
+                    "extra": {"event_type": event_type},
+                }
+                if ts is not None:
+                    step["timestamp"] = ts
+                reasoning = event.get("reasoning_content") or event.get("reasoning")
+                if isinstance(reasoning, str) and reasoning:
+                    step["reasoning_content"] = reasoning
+                steps.append(step)
+                continue
+
+            if event_type in {"user_message", "user", "task_instruction"}:
+                step_id = len(steps) + 1
+                msg = str(event.get("content") or event.get("message") or event_type)
+                step = {
+                    "step_id": step_id,
+                    "source": "user",
+                    "message": msg,
+                    "extra": {"event_type": event_type},
+                }
+                if ts is not None:
+                    step["timestamp"] = ts
+                steps.append(step)
+                continue
+
+            step_id = len(steps) + 1
+            msg = str(
+                event.get("message")
+                or event.get("content")
+                or event.get("summary")
+                or event_type
+                or "event"
+            )
+            extra = {"event_type": event_type or "system_event"}
+            if isinstance(event.get("turn"), int):
+                extra["turn"] = event["turn"]
+            step = {
+                "step_id": step_id,
+                "source": "system",
+                "message": msg,
+                "extra": extra,
+            }
+            if ts is not None:
+                step["timestamp"] = ts
+            steps.append(step)
+
+        if not steps:
+            steps.append(
+                {
+                    "step_id": 1,
+                    "source": "system",
+                    "message": "worker_run_recorded",
+                    "extra": {"event_type": "empty_trajectory"},
+                }
+            )
+
+        return {
+            "schema_version": "ATIF-v1.4",
+            "session_id": session_id,
+            "agent": agent_info,
+            "steps": steps,
+        }
 
     def _reset_live_trajectory(self, run_id: str | None = None) -> Path:
         with self._trajectory_lock:
             self._active_run_id = run_id
             self.logs_dir.mkdir(parents=True, exist_ok=True)
+            (self.logs_dir / "trajectory.json").unlink(missing_ok=True)
             path = self.logs_dir / "trajectory.jsonl"
             path.write_text("")
             return path

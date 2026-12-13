@@ -369,7 +369,7 @@ def test_irreducible_fresh_input_reports_existing_context_input_unfit(worker_bin
 
 @pytest.mark.parametrize('terminal', ['done', 'environment'])
 def test_terminal_round_does_not_dispatch_a_delivery_request(worker_binary, monkeypatch, terminal):
-    results = {'terminal': ToolResult(True, 'service "main" is not running')}
+    results = {'terminal': ToolResult(False, '', error='service "main" is not running')}
     worker, dispatches, _ = setup_worker(worker_binary, monkeypatch, results)
     observed = []
 

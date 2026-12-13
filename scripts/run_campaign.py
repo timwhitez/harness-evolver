@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import signal
 import shlex
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -357,6 +359,22 @@ def main() -> int:
         "--regression-selection-policy",
         choices=["stable-order", "adaptive"],
         default=None,
+    )
+    parser.add_argument(
+        "--two-speed-validation",
+        action="store_true",
+        help="Run keyless preflight -> diagnostic slice -> disjoint held-out validation funnel after accepted updates.",
+    )
+    parser.add_argument(
+        "--two-speed-diagnostic-slice-size",
+        type=int,
+        default=None,
+        help="Optional diagnostic slice size for two-speed validation funnel.",
+    )
+    parser.add_argument(
+        "--two-speed-require-efficiency",
+        action="store_true",
+        help="Require non-inferiority efficiency promotion during two-speed validation funnel.",
     )
     baseline_retry = parser.add_mutually_exclusive_group()
     baseline_retry.add_argument(
@@ -735,7 +753,11 @@ def main() -> int:
             "not a master-loop stop condition."
         )
 
-    loop = HLLoop(memory=memory, goal_store=goal_store)
+    loop = HLLoop(
+        memory=memory,
+        goal_store=goal_store,
+        campaign_id=args.campaign_id,
+    )
     _configure_loop(loop, trials_config, iteration_limit, args, parser)
     # Hide the held-out (D_out) split from the Codex proposer's regression
     # contracts so a held-out regression is a genuine anti-overfit signal.
@@ -745,6 +767,7 @@ def main() -> int:
     loop.regression_holdout_seed = int(regression_plan.get("holdout_seed") or 0)
     if args.resume:
         loop.iteration = _resume_loop_iteration_index(campaign_state)
+        loop.resumed_summary_ids = _resume_summary_ids_by_iteration(campaign_state)
 
     if not args.skip_network_preflight:
         preflight_result = _run_network_preflight(args, blocking=False)
@@ -898,6 +921,7 @@ def main() -> int:
             submit_requested=bool(args.submit or args.submit_check),
             update_policy=update_policy,
         )
+        pre_full_regression_proof: dict[str, Any] | None = None
         if pre_regression_enabled:
             baseline_pre_regression = last_codex_update_summary is None and not (
                 args.submit or args.submit_check
@@ -915,7 +939,32 @@ def main() -> int:
                         "active Codex update"
                     ),
                 )
-            pre_result = _run_regression(regression_plan["pre"]["argv"])
+            pre_worktree_fp = _regression_worktree_fingerprint()
+            pre_receipt_path: Path | None = None
+            pre_argv = list(regression_plan["pre"]["argv"])
+            if regression_lane == "full":
+                pre_receipt_path = (
+                    memory_path
+                    / "summaries"
+                    / f"{_safe_campaign_id(args.campaign_id)}_pre_regression_iter_{loop.iteration + 1:03d}.receipt.json"
+                )
+                pre_receipt_path.unlink(missing_ok=True)
+                pre_argv = [*pre_argv, "--receipt-path", str(pre_receipt_path)]
+            pre_result = _run_regression(pre_argv)
+            if pre_result.returncode == 0 and regression_lane == "full":
+                verified_pre_full = _regression_verified_full_evidence(
+                    [pre_result],
+                    receipt_paths=[pre_receipt_path],
+                    lane=regression_lane,
+                    memory=memory,
+                    model_scope=agent_model_scope,
+                )
+                if verified_pre_full:
+                    pre_full_regression_proof = {
+                        "worktree_fingerprint": pre_worktree_fp,
+                        "model_scope": agent_model_scope,
+                        "verified": True,
+                    }
             if pre_result.returncode != 0:
                 recovered = False
                 if last_codex_update_summary is not None:
@@ -1130,8 +1179,23 @@ def main() -> int:
         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
 
         post_regression_passed = False
+        iteration_mutated_worktree = bool(
+            summary.patches_applied
+            or frontier_regression.get("rollback_applied")
+            or (change_evaluation and change_evaluation.get("rollback_applied"))
+        )
         if regression_plan["post"]["enabled"] and summary.patches_applied:
-            post_result = _run_regression(regression_plan["post"]["argv"])
+            post_receipt_path: Path | None = None
+            post_argv = list(regression_plan["post"]["argv"])
+            if regression_lane == "full":
+                post_receipt_path = (
+                    memory_path
+                    / "summaries"
+                    / f"{_safe_campaign_id(args.campaign_id)}_post_regression_iter_{loop.iteration:03d}.receipt.json"
+                )
+                post_receipt_path.unlink(missing_ok=True)
+                post_argv = [*post_argv, "--receipt-path", str(post_receipt_path)]
+            post_result = _run_regression(post_argv)
             if post_result.returncode != 0:
                 recovered = _recover_from_codex_validation_failure(
                     loop,
@@ -1201,9 +1265,19 @@ def main() -> int:
                     _write_campaign_state(memory_path, args.campaign_id, campaign_state)
                     continue
                 return pending_status
-            _mark_pending_regression_snapshots_stable(memory, summary)
+            holdout_result: RegressionRunResult | None = None
+            holdout_receipt_path: Path | None = None
             if regression_plan["holdout"]["enabled"]:
-                holdout_result = _run_regression(regression_plan["holdout"]["argv"])
+                holdout_argv = list(regression_plan["holdout"]["argv"])
+                if regression_lane == "full":
+                    holdout_receipt_path = (
+                        memory_path
+                        / "summaries"
+                        / f"{_safe_campaign_id(args.campaign_id)}_holdout_regression_iter_{loop.iteration:03d}.receipt.json"
+                    )
+                    holdout_receipt_path.unlink(missing_ok=True)
+                    holdout_argv = [*holdout_argv, "--receipt-path", str(holdout_receipt_path)]
+                holdout_result = _run_regression(holdout_argv)
                 if holdout_result.returncode != 0:
                     recovered = _recover_from_codex_validation_failure(
                         loop,
@@ -1238,7 +1312,102 @@ def main() -> int:
                         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
                         continue
                     return holdout_result.returncode
-            post_regression_passed = regression_lane == "full"
+            if getattr(args, "two_speed_validation", False):
+                two_speed_outcome = _run_campaign_two_speed_validation(
+                    loop=loop,
+                    memory=memory,
+                    campaign_state=campaign_state,
+                    memory_path=memory_path,
+                    campaign_id=args.campaign_id,
+                    summary=summary,
+                    all_task_ids=campaign_tasks,
+                    agent_runner=runner,
+                    diagnostic_slice_size=getattr(
+                        args,
+                        "two_speed_diagnostic_slice_size",
+                        None,
+                    ),
+                    require_efficiency=bool(
+                        getattr(args, "two_speed_require_efficiency", False)
+                    ),
+                    holdout_fraction=float(
+                        regression_plan.get("holdout_fraction") or 0.2
+                    ),
+                    holdout_seed=int(regression_plan.get("holdout_seed") or 0),
+                )
+                if not two_speed_outcome.get("promoted"):
+                    recovered = _recover_from_codex_validation_failure(
+                        loop,
+                        memory,
+                        campaign_state,
+                        memory_path,
+                        args.campaign_id,
+                        summary,
+                        status=1,
+                        failure_marker="codex_update:rolled_back_two_speed_validation_gate",
+                        reason=(
+                            "two-speed validation funnel rejected candidate at stage "
+                            f"{two_speed_outcome.get('stopped_at_stage')}: "
+                            + "; ".join(two_speed_outcome.get("reasons") or [])
+                        ),
+                    )
+                    if recovered:
+                        last_codex_update_summary = None
+                        _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                        continue
+                    return 1
+            post_results = [post_result]
+            post_receipts = [post_receipt_path]
+            if holdout_result is not None:
+                post_results.append(holdout_result)
+                post_receipts.append(holdout_receipt_path)
+            _mark_pending_regression_snapshots_stable(memory, summary)
+            post_regression_passed = _regression_verified_full_evidence(
+                post_results,
+                receipt_paths=post_receipts,
+                lane=regression_lane,
+                memory=memory,
+                model_scope=agent_model_scope,
+            )
+        elif (
+            not iteration_mutated_worktree
+            and pre_full_regression_proof is not None
+            and pre_full_regression_proof.get("verified")
+            and pre_full_regression_proof.get("model_scope") == agent_model_scope
+            and _regression_worktree_fingerprint()
+            == pre_full_regression_proof.get("worktree_fingerprint")
+        ):
+            post_regression_passed = True
+        elif (
+            (args.submit_check or args.submit)
+            and regression_lane == "full"
+            and not iteration_mutated_worktree
+            and not pre_regression_enabled
+            and regression_plan["post"]["enabled"]
+        ):
+            submit_reg_receipt = (
+                memory_path
+                / "summaries"
+                / f"{_safe_campaign_id(args.campaign_id)}_submit_regression_iter_{loop.iteration:03d}.receipt.json"
+            )
+            submit_reg_receipt.unlink(missing_ok=True)
+            base_post_argv = list(
+                regression_plan.get("full_argv") or regression_plan["post"]["argv"]
+            )
+            submit_reg_argv = [
+                *base_post_argv,
+                "--receipt-path",
+                str(submit_reg_receipt),
+            ]
+            submit_reg_result = _run_regression(submit_reg_argv)
+            if submit_reg_result.returncode == 0:
+                post_regression_passed = _regression_verified_full_evidence(
+                    [submit_reg_result],
+                    receipt_paths=[submit_reg_receipt],
+                    lane=regression_lane,
+                    memory=memory,
+                    model_scope=agent_model_scope,
+                )
         if _summary_has_accepted_codex_update(summary):
             last_codex_update_summary = _accepted_codex_update_summary(
                 summary,
@@ -1382,9 +1551,25 @@ class HarborLoopRunner:
         self.jobs_dir = jobs_dir
 
     def run(self, instruction: str, context: dict[str, Any]):
+        task_id = str(context["task_id"])
+        effective_agent_config: dict[str, object] = self.agent_config
+        raw_previous = context.get("previous_errors")
+        if raw_previous:
+            from bench._harbor_adapter_issue16_base import (
+                sanitize_worker_previous_errors,
+            )
+
+            sanitized = sanitize_worker_previous_errors(
+                raw_previous,
+                task_id=task_id,
+            )
+            if sanitized:
+                effective_agent_config = dict(self.agent_config)
+                effective_agent_config["previous_errors"] = sanitized
+                effective_agent_config["_task_id_for_previous_errors"] = task_id
         return self.harbor.run_task(
-            task_id=str(context["task_id"]),
-            agent_config=self.agent_config,
+            task_id=task_id,
+            agent_config=effective_agent_config,
             timeout_audit=self.timeout_audit,
             jobs_dir=self.jobs_dir,
         )
@@ -1608,6 +1793,29 @@ def _resume_loop_iteration_index(campaign_state: dict[str, Any]) -> int:
     if max_completed_iteration > recorded_summary_count:
         return max_completed_iteration - 1
     return recorded_summary_count
+
+
+def _resume_summary_ids_by_iteration(campaign_state: dict[str, Any]) -> dict[int, str]:
+    """Return interrupted summary IDs keyed by iteration for resume reuse."""
+    recorded_summary_ids = {
+        str(entry.get("summary_id") or "")
+        for entry in _campaign_state_summaries(campaign_state)
+        if isinstance(entry, dict) and entry.get("summary_id")
+    }
+    resumed: dict[int, str] = {}
+    for entry in campaign_state.get("completed") or []:
+        if not isinstance(entry, dict):
+            continue
+        summary_id = str(entry.get("summary_id") or "").strip()
+        if not summary_id or summary_id in recorded_summary_ids:
+            continue
+        try:
+            iteration = int(entry.get("iteration") or 0)
+        except (TypeError, ValueError):
+            continue
+        if iteration > 0:
+            resumed[iteration] = summary_id
+    return resumed
 
 
 def _pending_current_rotation_tasks(
@@ -2080,13 +2288,8 @@ def _accepted_codex_update_summary_for_packet(
     packet_id: str,
 ) -> Any | None:
     if _summary_has_accepted_codex_update(summary):
-        summary_packet_id = str(
-            getattr(summary, "codex_update_packet_id", "")
-            or _codex_packet_id_from_diff_path(
-                str(getattr(summary, "codex_update_diff_path", "") or "")
-            )
-        )
-        if not packet_id or not summary_packet_id or summary_packet_id == packet_id:
+        summary_packet_id = _codex_update_packet_id_for_summary(campaign_state, summary)
+        if not packet_id or (summary_packet_id and summary_packet_id == packet_id):
             return summary
 
     accepted = _last_accepted_codex_update_summary(campaign_state)
@@ -2156,6 +2359,128 @@ def _record_frontier_event(
     campaign_state["updated_at"] = datetime.now().isoformat()
 
 
+def _resolve_paired_baseline_trials(
+    memory: Any,
+    campaign_state: dict[str, Any],
+    manifest: dict[str, Any],
+    frontier_before: dict[str, Any],
+    candidate_trials: list[Any],
+) -> tuple[list[Any], str]:
+    """Load pre-update baseline trials matching the pending update for paired evaluation."""
+    if not hasattr(memory, "get_trial"):
+        return [], "memory_unavailable"
+
+    candidate_task_ids = [
+        str(getattr(t, "task_id", "") or "")
+        for t in candidate_trials
+        if str(getattr(t, "task_id", "") or "")
+    ]
+    baseline_by_task: dict[str, Any] = {}
+
+    def _try_load(trial_id: str) -> None:
+        tid = str(trial_id or "").strip()
+        if not tid:
+            return
+        try:
+            loaded = memory.get_trial(tid)
+        except (FileNotFoundError, OSError, ValueError):
+            return
+        task_id = str(getattr(loaded, "task_id", "") or "")
+        if task_id and task_id not in baseline_by_task:
+            baseline_by_task[task_id] = loaded
+
+    for key in ("baseline_trial_ids", "source_trial_ids"):
+        for trial_id in manifest.get(key) or []:
+            _try_load(str(trial_id))
+
+    active_update = campaign_state.get("last_accepted_codex_update")
+    if isinstance(active_update, dict):
+        for trial_id in active_update.get("trial_ids") or []:
+            _try_load(str(trial_id))
+
+    tasks_before = (
+        frontier_before.get("tasks") if isinstance(frontier_before, dict) else {}
+    )
+    if isinstance(tasks_before, dict):
+        for task_id in candidate_task_ids:
+            entry = tasks_before.get(task_id)
+            if isinstance(entry, dict) and entry.get("last_trial_id"):
+                _try_load(str(entry["last_trial_id"]))
+
+    if not baseline_by_task:
+        return [], "no_baseline_trials"
+    matched = [
+        baseline_by_task[tid]
+        for tid in candidate_task_ids
+        if tid in baseline_by_task
+    ]
+    if len(matched) == len(candidate_task_ids) and matched:
+        return matched, "paired_complete"
+    return list(baseline_by_task.values()), "paired_incomplete"
+
+
+def _run_campaign_two_speed_validation(
+    *,
+    loop: Any,
+    memory: Any,
+    campaign_state: dict[str, Any],
+    memory_path: Path,
+    campaign_id: str,
+    summary: Any,
+    all_task_ids: Sequence[str] | None = None,
+    diagnostic_slice_tasks: Sequence[str] | None = None,
+    held_out_tasks: Sequence[str] | None = None,
+    agent_runner: Any = None,
+    diagnostic_runner: Any = None,
+    held_out_runner: Any = None,
+    diagnostic_baseline_trials: Sequence[Any] | None = None,
+    held_out_baseline_trials: Sequence[Any] | None = None,
+    diagnostic_slice_size: int | None = None,
+    holdout_fraction: float = 0.2,
+    holdout_seed: int = 0,
+    require_efficiency: bool = False,
+    token_weights: Any = None,
+    rate_card: Any = None,
+    non_inferiority_gate: Any = None,
+    preflight_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Campaign-reachable two-speed candidate validation funnel with recorded receipt."""
+    funnel_result = loop.run_two_speed_validation(
+        all_task_ids=all_task_ids,
+        diagnostic_slice_tasks=diagnostic_slice_tasks,
+        held_out_tasks=held_out_tasks,
+        diagnostic_slice_size=diagnostic_slice_size,
+        holdout_fraction=holdout_fraction,
+        holdout_seed=holdout_seed,
+        diagnostic_runner=diagnostic_runner,
+        held_out_runner=held_out_runner,
+        agent_runner=agent_runner,
+        diagnostic_baseline_trials=diagnostic_baseline_trials,
+        held_out_baseline_trials=held_out_baseline_trials,
+        non_inferiority_gate=non_inferiority_gate,
+        token_weights=token_weights,
+        rate_card=rate_card,
+        require_efficiency_on_slice=require_efficiency,
+        require_efficiency_on_holdout=require_efficiency,
+        preflight_kwargs=preflight_kwargs,
+    )
+    record: dict[str, Any] = {
+        "summary_id": str(getattr(summary, "summary_id", "") or ""),
+        "recorded_at": datetime.now().isoformat(),
+        "config": {
+            "holdout_fraction": holdout_fraction,
+            "holdout_seed": holdout_seed,
+            "diagnostic_slice_size": diagnostic_slice_size,
+            "require_efficiency": require_efficiency,
+        },
+        **funnel_result.to_dict(),
+    }
+    campaign_state.setdefault("two_speed_validations", []).append(record)
+    campaign_state["updated_at"] = datetime.now().isoformat()
+    _write_campaign_state(memory_path, campaign_id, campaign_state)
+    return record
+
+
 def _evaluate_pending_change_manifest(
     *,
     loop: Any,
@@ -2167,6 +2492,10 @@ def _evaluate_pending_change_manifest(
     trials: list[Any],
     frontier_before: dict[str, Any],
     update_policy: dict[str, int],
+    baseline_trials: list[Any] | None = None,
+    non_inferiority_gate: Any = None,
+    token_weights: Any = None,
+    rate_card: Any = None,
 ) -> dict[str, Any]:
     from hl.frontier import evaluate_change_manifest
 
@@ -2184,12 +2513,32 @@ def _evaluate_pending_change_manifest(
     if packet_id in already_evaluated:
         return {}
 
+    if baseline_trials is not None:
+        resolved_baselines = list(baseline_trials)
+        pairing_status = "explicit"
+    else:
+        resolved_baselines, pairing_status = _resolve_paired_baseline_trials(
+            memory,
+            campaign_state,
+            manifest,
+            frontier_before,
+            trials,
+        )
+
     evaluation = evaluate_change_manifest(
         manifest=manifest,
         trials=trials,
         frontier_before=frontier_before,
         summary_id=str(getattr(summary, "summary_id", "") or ""),
+        baseline_trials=resolved_baselines,
+        non_inferiority_gate=non_inferiority_gate,
+        token_weights=token_weights,
+        rate_card=rate_card,
     )
+    evaluation["efficiency_pairing_status"] = pairing_status
+    evaluation["baseline_trial_ids"] = [
+        str(getattr(t, "trial_id", "") or "") for t in resolved_baselines
+    ]
     active_update = campaign_state.get("last_accepted_codex_update")
     if isinstance(active_update, dict):
         for key in (
@@ -2261,12 +2610,14 @@ def _evaluate_pending_change_manifest(
         evaluation["rollback_cooldown_stop_condition"] = False
         evaluation["sub_agent_cooldown_stop_condition"] = False
         if rolled_back:
-            if _summary_has_accepted_codex_update(summary):
+            if rollback_summary is summary and _summary_has_accepted_codex_update(summary):
                 _mark_codex_update_rolled_back(
                     summary,
                     "codex_update:rolled_back_prediction_miss",
                 )
-            _clear_last_accepted_codex_update(campaign_state)
+            active = campaign_state.get("last_accepted_codex_update")
+            if not isinstance(active, dict) or str(active.get("packet_id") or "") in {"", packet_id}:
+                _clear_last_accepted_codex_update(campaign_state)
 
     campaign_state["updated_at"] = datetime.now().isoformat()
     _write_campaign_state(memory_path, campaign_id, campaign_state)
@@ -2350,12 +2701,14 @@ def _frontier_regression_gate(
             reason=reason,
         )
         if event["rollback_applied"]:
-            if _summary_has_accepted_codex_update(summary):
+            if rollback_summary is summary and _summary_has_accepted_codex_update(summary):
                 _mark_codex_update_rolled_back(
                     summary,
                     "codex_update:rolled_back_frontier_regression",
                 )
-            _clear_last_accepted_codex_update(campaign_state)
+            active = campaign_state.get("last_accepted_codex_update")
+            if not isinstance(active, dict) or str(active.get("packet_id") or "") in {"", packet_id}:
+                _clear_last_accepted_codex_update(campaign_state)
     _attach_next_eval_result_to_failure_attempts(
         campaign_state,
         packet_id=packet_id,
@@ -4393,6 +4746,7 @@ def _regression_plan(
         "retry_baseline_failures": retry_baseline_failures,
         "holdout_fraction": holdout_fraction,
         "holdout_seed": holdout_seed,
+        "full_argv": list(base) if enabled else [],
         "pre": {
             "enabled": pre_enabled,
             "argv": base if pre_enabled else [],
@@ -9134,7 +9488,22 @@ def _rollback_codex_update_after_failed_validation(
         if summary is not None
         else ""
     )
-    if hasattr(update_engine, "rollback_last_accepted"):
+    packet_id = (
+        str(
+            getattr(summary, "codex_update_packet_id", "")
+            or _codex_packet_id_from_diff_path(diff_path)
+        )
+        if summary is not None
+        else ""
+    )
+    if (diff_path or packet_id) and hasattr(update_engine, "rollback_accepted"):
+        rolled_back = bool(
+            update_engine.rollback_accepted(
+                packet_id=packet_id,
+                diff_path=diff_path,
+            )
+        )
+    elif hasattr(update_engine, "rollback_last_accepted"):
         rolled_back = bool(update_engine.rollback_last_accepted())
         if not rolled_back and diff_path and hasattr(update_engine, "rollback_diff"):
             rolled_back = bool(update_engine.rollback_diff(diff_path))
@@ -9146,11 +9515,6 @@ def _rollback_codex_update_after_failed_validation(
         return False
     if hasattr(memory, "save_component_lesson"):
         summary_id = str(getattr(summary, "summary_id", "") or "")
-        packet_id = (
-            str(getattr(summary, "codex_update_packet_id", "") or "")
-            if summary is not None
-            else ""
-        )
         memory.save_component_lesson(
             "codex_update",
             _codex_update_outcome_lesson(
@@ -9864,7 +10228,17 @@ def _invalidate_pending_regression_snapshots(
                 task_id,
                 model_scope=model_scopes.get(task_id, ""),
             )
-            if snapshot is not None and snapshot.validation_status != "pending":
+            pending_candidate = getattr(snapshot, "pending_candidate", None)
+            has_matching_staged_pending = (
+                isinstance(pending_candidate, dict)
+                and str(pending_candidate.get("source_summary_id") or "")
+                == str(getattr(summary, "summary_id", "") or "")
+            )
+            if (
+                snapshot is not None
+                and snapshot.validation_status != "pending"
+                and not has_matching_staged_pending
+            ):
                 continue
         memory.invalidate_regression(
             task_id,
@@ -9979,6 +10353,162 @@ def _submit_plan_for_dry_run(
     }
 
 
+def _regression_worktree_fingerprint() -> str:
+    """Return a version fingerprint of HEAD + tracked harness/code/config diff."""
+    try:
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if head_proc.returncode != 0:
+            return ""
+        head = head_proc.stdout.strip()
+        diff_proc = subprocess.run(
+            [
+                "git",
+                "diff",
+                "HEAD",
+                "--",
+                "harness",
+                "bench",
+                "hl",
+                "meta",
+                "scripts",
+                "config",
+                "crates",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        status_proc = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--",
+                "harness",
+                "bench",
+                "hl",
+                "meta",
+                "scripts",
+                "config",
+                "crates",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    digest = hashlib.sha256(
+        (diff_proc.stdout + "\n---\n" + status_proc.stdout).encode("utf-8", errors="replace")
+    ).hexdigest()[:20]
+    return f"{head}:{digest}"
+
+
+def _regression_verified_full_evidence(
+    results: list[RegressionRunResult],
+    *,
+    receipt_paths: list[Path | None],
+    lane: str,
+    memory: Any,
+    model_scope: str,
+) -> bool:
+    """Confirm that a full-lane regression actually verified comparable snapshots."""
+    if lane != "full" or not results:
+        return False
+    if any(res.returncode != 0 for res in results):
+        return False
+
+    from hl.model_scope import model_scope_matches
+
+    parsed_receipts: list[dict[str, Any]] = []
+    for receipt_path in receipt_paths:
+        if receipt_path is None or not receipt_path.exists():
+            continue
+        try:
+            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        parsed_receipts.append(payload)
+
+    if parsed_receipts:
+        total_verified = 0
+        for receipt in parsed_receipts:
+            if receipt.get("lane") != "full" or receipt.get("returncode") != 0:
+                return False
+            receipt_scope = str(receipt.get("model_scope") or "")
+            if model_scope and receipt_scope and not model_scope_matches(receipt_scope, model_scope):
+                return False
+            total_verified += int(receipt.get("snapshots_verified") or 0)
+        return total_verified > 0
+
+    for res in results:
+        lowered = (res.stdout or "").lower()
+        if "no regression snapshots found" in lowered or "no comparable" in lowered:
+            return False
+    if not hasattr(memory, "list_regression_snapshots"):
+        return False
+    try:
+        snapshots = memory.list_regression_snapshots(model_scope=model_scope)
+    except Exception:
+        return False
+    stable = [
+        snap
+        for snap in snapshots
+        if str(getattr(snap, "validation_status", "stable") or "stable") == "stable"
+    ]
+    return len(stable) > 0
+
+
+def _resolve_submit_job_dir(
+    args: argparse.Namespace,
+    trials: list[Any],
+    summary: Any,
+) -> tuple[str | Path | None, str | None]:
+    explicit = getattr(args, "best_job_dir", None)
+    if explicit:
+        return explicit, None
+    if not trials:
+        return (
+            None,
+            "cannot auto-select Harbor job dir for empty summary; run a standalone complete Harbor evaluation job and pass --best-job-dir",
+        )
+    missing_job_dir = False
+    distinct_dirs: list[str] = []
+    seen_resolved: set[str] = set()
+    for trial in trials:
+        raw_dir = str(getattr(trial, "harbor_job_dir", "") or "").strip()
+        if not raw_dir:
+            missing_job_dir = True
+            continue
+        norm = str(Path(raw_dir).resolve())
+        if norm not in seen_resolved:
+            seen_resolved.add(norm)
+            distinct_dirs.append(raw_dir)
+    if missing_job_dir:
+        return (
+            None,
+            "one or more trials in the summary have no Harbor job directory; run a standalone complete Harbor evaluation job and pass --best-job-dir",
+        )
+    if len(distinct_dirs) != 1:
+        total_tasks = int(getattr(summary, "total_tasks", len(trials)) or len(trials))
+        return (
+            None,
+            (
+                f"multi-task campaign summary spans {len(distinct_dirs)} separate per-task "
+                f"Harbor job directories; run a standalone complete Harbor evaluation job "
+                f"covering all {total_tasks} tasks and pass --best-job-dir"
+            ),
+        )
+    return distinct_dirs[0], None
+
+
 def _submit_after_summary(
     *,
     args: argparse.Namespace,
@@ -9988,18 +10518,39 @@ def _submit_after_summary(
     summary: Any,
     full_regression_passed: bool,
 ):
-    from hl.submit import SubmitGate
+    from hl.submit import SubmitGate, SubmitGateResult
 
+    config = _resolve_submit_config(args, trials_config)
     gate = SubmitGate(
-        _resolve_submit_config(args, trials_config),
+        config,
         submissions_dir=memory_path / "submissions",
     )
     trials = [memory.get_trial(trial_id) for trial_id in summary.trial_ids]
-    best_trial = max(trials, key=lambda trial: trial.score)
     attempts_per_task = _attempts_per_task_from_trials(trials)
+    resolved_job_dir, job_dir_error = _resolve_submit_job_dir(args, trials, summary)
+    if job_dir_error is not None:
+        reasons = [job_dir_error]
+        if not config.enabled:
+            reasons.append("submit.enabled is false")
+        if summary.overall_score < config.trigger_score:
+            reasons.append(
+                f"score {summary.overall_score} is below trigger {config.trigger_score}"
+            )
+        if summary.total_tasks < config.min_tasks_evaluated:
+            reasons.append(
+                f"tasks evaluated {summary.total_tasks} is below minimum {config.min_tasks_evaluated}"
+            )
+        if config.require_full_regression and not full_regression_passed:
+            reasons.append("full regression did not pass")
+        return SubmitGateResult(
+            eligible=False,
+            reasons=reasons,
+            intent_path=str(gate.submissions_dir / f"{args.campaign_id}.intent.json"),
+            result_path=str(gate.submissions_dir / f"{args.campaign_id}.json"),
+        )
     return gate.submit_once(
         campaign_id=args.campaign_id,
-        best_job_dir=args.best_job_dir or best_trial.harbor_job_dir,
+        best_job_dir=resolved_job_dir,
         score=summary.overall_score,
         tasks_evaluated=summary.total_tasks,
         full_regression_passed=full_regression_passed,

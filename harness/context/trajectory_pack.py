@@ -296,6 +296,22 @@ def _receipts_path_for_archive(
     raise FileNotFoundError(f"Archived trajectory target does not exist: {target}")
 
 
+def _iter_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL text strictly on physical ASCII line breaks (LF / CRLF).
+
+    Python's ``str.splitlines()`` also splits on Unicode line/paragraph
+    separators (U+2028 / U+2029) and other control characters, which are valid
+    unescaped characters inside JSON string literals when written with
+    ``ensure_ascii=False``.
+    """
+    lines: list[str] = []
+    for raw in text.split("\n"):
+        cleaned = raw.rstrip("\r").strip()
+        if cleaned:
+            lines.append(cleaned)
+    return lines
+
+
 def load_archived_evaluation_receipts(
     archive_path: str | Path,
     *,
@@ -306,10 +322,7 @@ def load_archived_evaluation_receipts(
     if not sidecar.is_file():
         return []
     receipts: list[dict[str, Any]] = []
-    for line in sidecar.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
+    for stripped in _iter_jsonl_lines(sidecar.read_text(encoding="utf-8")):
         parsed = json.loads(stripped)
         if isinstance(parsed, dict):
             receipts.append(parsed)
@@ -343,25 +356,20 @@ def replay_archived_trial_directory(
     original_traj_bytes = traj_jsonl.read_bytes() if traj_jsonl.is_file() else None
     if not pack_data.get("trajectory") and original_traj_bytes is not None:
         events: list[dict[str, Any]] = []
-        for line in original_traj_bytes.decode("utf-8").splitlines():
-            stripped = line.strip()
-            if stripped:
-                decoded = json.loads(stripped)
-                if isinstance(decoded, dict):
-                    events.append(decoded)
+        for stripped in _iter_jsonl_lines(original_traj_bytes.decode("utf-8")):
+            decoded = json.loads(stripped)
+            if isinstance(decoded, dict):
+                events.append(decoded)
         pack_data["trajectory"] = events
 
     thread_lock = _get_sidecar_lock(sidecar)
     sidecar.parent.mkdir(parents=True, exist_ok=True)
-    with thread_lock, sidecar.open("a+", encoding="utf-8") as handle:
+    with thread_lock, sidecar.open("a+", encoding="utf-8", newline="\n") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             handle.seek(0)
             existing_receipts: list[dict[str, Any]] = []
-            for raw_line in handle.read().splitlines():
-                stripped_line = raw_line.strip()
-                if not stripped_line:
-                    continue
+            for stripped_line in _iter_jsonl_lines(handle.read()):
                 parsed_line = json.loads(stripped_line)
                 if isinstance(parsed_line, dict):
                     existing_receipts.append(parsed_line)

@@ -12,11 +12,13 @@ Storage layout:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from glob import escape as glob_escape
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,28 @@ def _normalize_lesson_body(body: str) -> str:
     different trial id or with trailing whitespace is treated as one entry.
     """
     return " ".join(str(body).split()).lower()
+
+
+def _parse_iso_timestamp_epoch(raw: Any, *, fallback: float = 0.0) -> float:
+    """Convert a datetime or ISO-8601 string to a UTC epoch float for stable sorting."""
+    dt: datetime | None = None
+    if isinstance(raw, datetime):
+        dt = raw
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            dt = None
+    if dt is None:
+        return float(fallback)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.timestamp()
 
 
 @dataclass(frozen=True)
@@ -199,22 +223,33 @@ class FileSystemMemory(MemoryStore):
     def list_trials(self, task_id: str | None = None) -> list[str]:
         if not self.runs_dir.exists():
             return []
-        if task_id:
-            prefixed = self._list_trials_by_task_prefix(task_id)
-            if prefixed:
-                return prefixed
-        trials: list[str] = []
+        entries: list[tuple[float, str]] = []
         for trial_dir in self.runs_dir.iterdir():
-            if trial_dir.is_dir():
-                result_path = trial_dir / "result.json"
-                if result_path.exists():
-                    if task_id:
-                        result = TrialResult.model_validate_json(result_path.read_text())
-                        if result.task_id == task_id:
-                            trials.append(trial_dir.name)
-                    else:
-                        trials.append(trial_dir.name)
-        return sorted(trials)
+            if not trial_dir.is_dir():
+                continue
+            result_path = trial_dir / "result.json"
+            if not result_path.exists():
+                continue
+            try:
+                raw_text = result_path.read_text(encoding="utf-8")
+                payload = json.loads(raw_text)
+            except (OSError, json.JSONDecodeError, UnicodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if task_id is not None and str(payload.get("task_id") or "") != task_id:
+                continue
+            try:
+                fallback_mtime = result_path.stat().st_mtime
+            except OSError:
+                fallback_mtime = 0.0
+            epoch = _parse_iso_timestamp_epoch(
+                payload.get("timestamp"),
+                fallback=fallback_mtime,
+            )
+            entries.append((epoch, trial_dir.name))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return [trial_id for _, trial_id in entries]
 
     def task_historical_analysis_lessons(self, task_id: str) -> list[str]:
         """Return recent task-specific analysis lessons for Worker context.
@@ -491,6 +526,35 @@ class FileSystemMemory(MemoryStore):
         path.write_text(summary.model_dump_json(indent=2))
         return summary.summary_id
 
+    def summary_exists(self, summary_id: str) -> bool:
+        return (self.summaries_dir / f"{summary_id}.json").exists()
+
+    def get_summary(self, summary_id: str) -> TrialSummary:
+        path = self.summaries_dir / f"{summary_id}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"Summary {summary_id} not found")
+        return TrialSummary.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def list_summaries(self) -> list[str]:
+        if not self.summaries_dir.exists():
+            return []
+        entries: list[tuple[float, float, str]] = []
+        for path in self.summaries_dir.glob("*.json"):
+            try:
+                summary = TrialSummary.model_validate_json(
+                    path.read_text(encoding="utf-8")
+                )
+            except Exception:
+                continue
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            epoch = _parse_iso_timestamp_epoch(summary.timestamp, fallback=mtime)
+            entries.append((epoch, mtime, summary.summary_id))
+        entries.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [summary_id for _, _, summary_id in entries]
+
     def attach_codex_update(
         self,
         trial_id: str,
@@ -573,15 +637,33 @@ class FileSystemMemory(MemoryStore):
     def get_latest_summary(self) -> TrialSummary | None:
         if not self.summaries_dir.exists():
             return None
-        files = sorted(self.summaries_dir.glob("*.json"), reverse=True)
-        for path in files:
+        best: tuple[tuple[float, float, str], TrialSummary] | None = None
+        for path in self.summaries_dir.glob("*.json"):
             try:
-                return TrialSummary.model_validate_json(path.read_text())
+                summary = TrialSummary.model_validate_json(
+                    path.read_text(encoding="utf-8")
+                )
             except Exception:
                 continue
-        return None
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            key = (
+                _parse_iso_timestamp_epoch(summary.timestamp, fallback=mtime),
+                mtime,
+                path.name,
+            )
+            if best is None or key > best[0]:
+                best = (key, summary)
+        return best[1] if best is not None else None
 
     def save_regression(self, task_id: str, snapshot: RegressionSnapshot) -> None:
+        if snapshot.task_id and snapshot.task_id != task_id:
+            raise ValueError(
+                f"RegressionSnapshot.task_id ({snapshot.task_id!r}) disagrees with "
+                f"target task_id ({task_id!r})"
+            )
         payload = snapshot.model_dump_json(indent=2)
         path = self._regression_path(task_id, model_scope=snapshot.model_scope)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -609,6 +691,20 @@ class FileSystemMemory(MemoryStore):
             if not replaced:
                 tmp_path.unlink(missing_ok=True)
             raise
+        legacy_same_dir = (
+            self._legacy_scoped_regression_path(task_id, snapshot.model_scope)
+            if snapshot.model_scope
+            else self._legacy_regression_path(task_id)
+        )
+        if legacy_same_dir != path and legacy_same_dir.exists():
+            try:
+                legacy_snap = RegressionSnapshot.model_validate_json(
+                    legacy_same_dir.read_text(encoding="utf-8")
+                )
+                if legacy_snap.task_id == task_id:
+                    legacy_same_dir.unlink(missing_ok=True)
+            except Exception:
+                pass
         try:
             dir_fd = os.open(path.parent, os.O_RDONLY)
             try:
@@ -632,6 +728,30 @@ class FileSystemMemory(MemoryStore):
         snapshot = self.get_regression_snapshot(task_id, model_scope=model_scope)
         if snapshot is None:
             return False
+        pending_payload = snapshot.pending_candidate
+        if isinstance(pending_payload, dict):
+            pending_summary = str(pending_payload.get("source_summary_id") or "")
+            if not source_summary_id or pending_summary == source_summary_id:
+                candidate = RegressionSnapshot.model_validate(pending_payload)
+                candidate.validation_status = "stable"
+                candidate.invalidation_reason = ""
+                candidate.pending_candidate = None
+                candidate.regression_runs = snapshot.regression_runs
+                candidate.regression_failures = snapshot.regression_failures
+                candidate.regression_transient_failures = snapshot.regression_transient_failures
+                candidate.last_regression_status = snapshot.last_regression_status
+                candidate.last_regression_at = snapshot.last_regression_at
+                candidate.last_regression_wall_time_seconds = (
+                    snapshot.last_regression_wall_time_seconds
+                )
+                candidate.regression_cooldown_until = snapshot.regression_cooldown_until
+                candidate.regression_cooldown_reason = snapshot.regression_cooldown_reason
+                candidate.previous_stable_snapshot = snapshot.model_dump(
+                    mode="json",
+                    exclude={"pending_candidate", "previous_stable_snapshot"},
+                )
+                self.save_regression(task_id, candidate)
+                return True
         if source_summary_id and snapshot.source_summary_id != source_summary_id:
             return False
         snapshot.validation_status = "stable"
@@ -650,10 +770,25 @@ class FileSystemMemory(MemoryStore):
         snapshot = self.get_regression_snapshot(task_id, model_scope=model_scope)
         if snapshot is None:
             return False
+        pending_payload = snapshot.pending_candidate
+        if isinstance(pending_payload, dict) and snapshot.validation_status == "stable":
+            pending_summary = str(pending_payload.get("source_summary_id") or "")
+            if source_summary_id and pending_summary == source_summary_id:
+                snapshot.pending_candidate = None
+                self.save_regression(task_id, snapshot)
+                return True
         if source_summary_id and snapshot.source_summary_id != source_summary_id:
             return False
+        if isinstance(snapshot.previous_stable_snapshot, dict):
+            restored = RegressionSnapshot.model_validate(snapshot.previous_stable_snapshot)
+            restored.validation_status = "stable"
+            restored.pending_candidate = None
+            restored.previous_stable_snapshot = None
+            self.save_regression(task_id, restored)
+            return True
         snapshot.validation_status = "invalidated"
         snapshot.invalidation_reason = reason
+        snapshot.pending_candidate = None
         self.save_regression(task_id, snapshot)
         return True
 
@@ -889,32 +1024,57 @@ class FileSystemMemory(MemoryStore):
                         patches.append(patch_dir.name)
         return sorted(patches)
 
+    def _load_verified_regression_file(
+        self,
+        path: Path,
+        *,
+        task_id: str,
+        model_scope: str = "",
+    ) -> RegressionSnapshot | None:
+        if not path.exists():
+            return None
+        snapshot = self._with_model_scope_from_source_trial(
+            RegressionSnapshot.model_validate_json(path.read_text(encoding="utf-8"))
+        )
+        if snapshot.task_id != task_id:
+            return None
+        if model_scope and not model_scope_matches(snapshot.model_scope, model_scope):
+            return None
+        return snapshot
+
     def get_regression_snapshot(
         self,
         task_id: str,
         *,
         model_scope: str = "",
     ) -> RegressionSnapshot | None:
-        path = self._regression_path(task_id, model_scope=model_scope)
-        if not path.exists():
-            if model_scope:
-                legacy = self.get_regression_snapshot(task_id)
-                if legacy is None:
-                    return None
-                return (
-                    legacy
-                    if model_scope_matches(legacy.model_scope, model_scope)
-                    else None
-                )
-            legacy_path = self._legacy_regression_path(task_id)
-            if not legacy_path.exists():
-                return None
-            return self._with_model_scope_from_source_trial(
-                RegressionSnapshot.model_validate_json(legacy_path.read_text())
+        candidates: list[tuple[Path, str]] = []
+        if model_scope:
+            candidates.append(
+                (self._regression_path(task_id, model_scope=model_scope), model_scope)
             )
-        return self._with_model_scope_from_source_trial(
-            RegressionSnapshot.model_validate_json(path.read_text())
-        )
+            candidates.append(
+                (self._legacy_scoped_regression_path(task_id, model_scope), model_scope)
+            )
+            candidates.append((self._regression_path(task_id), model_scope))
+            candidates.append((self._legacy_regression_path(task_id), model_scope))
+        else:
+            candidates.append((self._regression_path(task_id), ""))
+            candidates.append((self._legacy_regression_path(task_id), ""))
+
+        seen_paths: set[Path] = set()
+        for path, required_scope in candidates:
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            snapshot = self._load_verified_regression_file(
+                path,
+                task_id=task_id,
+                model_scope=required_scope,
+            )
+            if snapshot is not None:
+                return snapshot
+        return None
 
     def list_regression_snapshots(
         self,
@@ -969,17 +1129,35 @@ class FileSystemMemory(MemoryStore):
         return snapshot
 
     def _regression_path(self, task_id: str, *, model_scope: str = "") -> Path:
-        safe_name = self._safe_task_name(task_id)
+        storage_key = self._task_storage_key(task_id)
         if model_scope:
             return (
                 self.regressions_dir
                 / safe_model_scope_name(model_scope)
-                / f"{safe_name}.json"
+                / f"{storage_key}.json"
             )
-        return self._legacy_regression_path(task_id)
+        return self.regressions_dir / f"{storage_key}.json"
+
+    def _legacy_scoped_regression_path(self, task_id: str, model_scope: str) -> Path:
+        return (
+            self.regressions_dir
+            / safe_model_scope_name(model_scope)
+            / f"{self._safe_task_name(task_id)}.json"
+        )
 
     def _legacy_regression_path(self, task_id: str) -> Path:
         return self.regressions_dir / f"{self._safe_task_name(task_id)}.json"
+
+    def _task_storage_key(self, task_id: str) -> str:
+        raw = str(task_id)
+        if raw and len(raw) <= 80 and re.fullmatch(r"[A-Za-z0-9-]+", raw):
+            return raw
+        safe_prefix = re.sub(r"[^A-Za-z0-9.-]+", "_", raw).strip("._-")
+        if not safe_prefix:
+            safe_prefix = "task"
+        safe_prefix = safe_prefix[:64]
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return f"{safe_prefix}__{digest}"
 
     def _safe_task_name(self, task_id: str) -> str:
         return task_id.replace("/", "_").replace("::", "_")

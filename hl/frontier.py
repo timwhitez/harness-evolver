@@ -16,6 +16,8 @@ from bench.worker_metrics import (
 )
 from hl.attribution import FailureAttributor
 from hl.evaluation_applicability import (
+    COMPARABILITY_DIMENSIONS,
+    compare_evaluation_applicability,
     extract_condition_observation,
     extract_harness_change_identity,
     extract_trial_observation,
@@ -72,6 +74,21 @@ def load_frontier(path: str | Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _trial_is_verified_pass(trial: Any) -> bool:
+    if trial_is_infrastructure_failure(trial):
+        return False
+    verified = bool(getattr(trial, "verified", False))
+    if not verified:
+        return False
+    score = _optional_float(getattr(trial, "score", None))
+    if score is None or score < 1.0 or score > 1.0:
+        return False
+    status = str(getattr(getattr(trial, "status", None), "value", "") or "").lower()
+    if status and status != "passed":
+        return False
+    return True
+
+
 def update_frontier(
     frontier: dict[str, Any],
     *,
@@ -87,8 +104,12 @@ def update_frontier(
         task_id = str(getattr(trial, "task_id", "") or "")
         if not task_id:
             continue
-        score = _safe_float(getattr(trial, "score", 0.0))
+        raw_score = _optional_float(getattr(trial, "score", 0.0))
+        score = raw_score if raw_score is not None and 0.0 <= raw_score <= 1.0 else 0.0
+        verified = bool(getattr(trial, "verified", False))
         status = str(getattr(getattr(trial, "status", None), "value", "") or "")
+        is_infra = trial_is_infrastructure_failure(trial)
+        is_verified_pass = _trial_is_verified_pass(trial)
         entry = tasks.setdefault(
             task_id,
             {
@@ -104,27 +125,11 @@ def update_frontier(
                 "attempts": 0,
                 "passes": 0,
                 "failures": 0,
+                "infra_failures": 0,
                 "regressed_after_packet": [],
                 "history": [],
             },
         )
-        previous_best = _safe_float(entry.get("best_score"), default=-1.0)
-        if previous_best >= 1.0 and score < previous_best and active_packet_id:
-            regressions = entry.setdefault("regressed_after_packet", [])
-            if active_packet_id not in regressions:
-                regressions.append(active_packet_id)
-        entry["attempts"] = int(entry.get("attempts") or 0) + 1
-        entry["passes"] = int(entry.get("passes") or 0) + (1 if score >= 1.0 else 0)
-        entry["failures"] = int(entry.get("failures") or 0) + (1 if score < 1.0 else 0)
-        entry["last_score"] = score
-        entry["last_trial_id"] = str(getattr(trial, "trial_id", "") or "")
-        entry["last_summary_id"] = summary_id
-        entry["last_status"] = status
-        entry["updated_at"] = now
-        if score > previous_best:
-            entry["best_score"] = score
-            entry["best_trial_id"] = str(getattr(trial, "trial_id", "") or "")
-            entry["best_packet_id"] = active_packet_id
         history = entry.setdefault("history", [])
         history.append(
             {
@@ -132,11 +137,38 @@ def update_frontier(
                 "trial_id": str(getattr(trial, "trial_id", "") or ""),
                 "score": score,
                 "status": status,
+                "verified": verified,
+                "infrastructure_excluded": is_infra,
                 "packet_id": active_packet_id,
                 "recorded_at": now,
             }
         )
         entry["history"] = history[-10:]
+        entry["updated_at"] = now
+
+        if is_infra:
+            # Preserve raw infrastructure failure record without polluting capability
+            # stats or attributing an infrastructure failure as a packet regression.
+            entry["infra_failures"] = int(entry.get("infra_failures") or 0) + 1
+            continue
+
+        effective_score = score if verified else 0.0
+        previous_best = _safe_float(entry.get("best_score"), default=-1.0)
+        if previous_best >= 1.0 and not is_verified_pass and active_packet_id:
+            regressions = entry.setdefault("regressed_after_packet", [])
+            if active_packet_id not in regressions:
+                regressions.append(active_packet_id)
+        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        entry["passes"] = int(entry.get("passes") or 0) + (1 if is_verified_pass else 0)
+        entry["failures"] = int(entry.get("failures") or 0) + (0 if is_verified_pass else 1)
+        entry["last_score"] = effective_score
+        entry["last_trial_id"] = str(getattr(trial, "trial_id", "") or "")
+        entry["last_summary_id"] = summary_id
+        entry["last_status"] = status
+        if verified and effective_score > previous_best:
+            entry["best_score"] = effective_score
+            entry["best_trial_id"] = str(getattr(trial, "trial_id", "") or "")
+            entry["best_packet_id"] = active_packet_id
 
     frontier["schema_version"] = FRONTIER_SCHEMA_VERSION
     frontier["campaign_id"] = campaign_id
@@ -265,10 +297,14 @@ def evaluate_change_manifest(
     hits: list[dict[str, Any]] = []
     misses: list[dict[str, Any]] = []
     evaluated: list[dict[str, Any]] = []
+    infra_excluded_tasks: list[str] = []
 
     for trial in trials:
         task_id = str(getattr(trial, "task_id", "") or "")
         if not task_id:
+            continue
+        if trial_is_infrastructure_failure(trial):
+            infra_excluded_tasks.append(task_id)
             continue
         current_score = _safe_float(getattr(trial, "score", 0.0))
         raw_before = tasks_before.get(task_id)
@@ -297,7 +333,7 @@ def evaluate_change_manifest(
             )
             previous_score = None
             previous_best = None
-        current_passed = current_score >= 1.0
+        current_passed = _trial_is_verified_pass(trial)
         labels = _trial_labels(trial)
         expected_matched_classes = _matched_classes(labels, expected_classes)
         risk_matched_classes = _matched_classes(labels, risk_classes)
@@ -429,6 +465,7 @@ def evaluate_change_manifest(
         "evaluated_at": datetime.now().isoformat(),
         "prediction": prediction,
         "evaluated_trials": evaluated,
+        "infra_excluded_tasks": infra_excluded_tasks,
         "flipped_pass": flipped_pass,
         "flipped_fail": flipped_fail,
         "unchanged_fail": unchanged_fail,
@@ -793,6 +830,61 @@ def _select_cost_and_efficiency(
     return None, None, None, None, None, last_reason
 
 
+def _check_promotion_comparability(
+    baseline_trials: Sequence[Any],
+    candidate_trials: Sequence[Any],
+) -> list[str]:
+    """Verify baseline vs candidate arms have no conflicting comparability dimensions.
+
+    Reuses ``evaluation_applicability`` across ``worker_config``, ``task_split``,
+    ``evaluator``, and ``tool_env_interface`` so model swaps or changed evaluation
+    conditions are never credited as harness efficiency gains.
+    """
+    base_obs = [extract_trial_observation(t) for t in baseline_trials]
+    cand_obs = [extract_trial_observation(t) for t in candidate_trials]
+    base_merged = merge_condition_observations(base_obs)
+    cand_merged = merge_condition_observations(cand_obs)
+
+    reasons: list[str] = []
+    for reason in base_merged.get("reasons") or []:
+        if str(reason).startswith("conflicting_"):
+            reasons.append(f"baseline_{reason}")
+    for reason in cand_merged.get("reasons") or []:
+        if str(reason).startswith("conflicting_"):
+            reasons.append(f"candidate_{reason}")
+
+    comparison = compare_evaluation_applicability(base_merged, cand_merged)
+    for dim in comparison.get("mismatched_dimensions") or []:
+        reasons.append(f"incomparable_{dim}")
+
+    # Also catch explicit model/provider conflicts when one or both sides only
+    # recorded a partial worker identity (e.g., model_used without provider).
+    if "incomparable_worker_config" not in reasons:
+        def _worker_hints(merged: Mapping[str, Any], obs_list: list[dict[str, Any]]) -> dict[str, set[str]]:
+            hints: dict[str, set[str]] = {}
+            wc = (merged.get("conditions") or {}).get("worker_config")
+            if isinstance(wc, Mapping) and isinstance(wc.get("config"), Mapping):
+                for k, v in wc["config"].items():
+                    if v:
+                        hints.setdefault(str(k), set()).add(str(v))
+            for obs in obs_list:
+                for k, v in (obs.get("partial_worker") or {}).items():
+                    if v:
+                        hints.setdefault(str(k), set()).add(str(v))
+            return hints
+
+        b_hints = _worker_hints(base_merged, base_obs)
+        c_hints = _worker_hints(cand_merged, cand_obs)
+        for key in sorted(set(b_hints) & set(c_hints)):
+            if b_hints[key] != c_hints[key]:
+                reasons.append(f"incomparable_worker_config:{key}")
+                break
+
+    # Also catch one-sided missing dimension conflicts when partial hints differ
+    # or when known condition differs across matched pairs per task.
+    return sorted(set(reasons))
+
+
 def evaluate_candidate_promotion(
     baseline_trials: Sequence[Any],
     candidate_trials: Sequence[Any],
@@ -849,7 +941,7 @@ def evaluate_candidate_promotion(
         exclude_finalized_infrastructure=exclude_finalized_infrastructure,
     )
 
-    paired, _, _, pair_reasons = _pair_scheduled_trials(
+    paired, base_sched, cand_sched, pair_reasons = _pair_scheduled_trials(
         baseline_trials,
         candidate_trials,
         exclude_finalized_infrastructure=exclude_finalized_infrastructure,
@@ -869,6 +961,22 @@ def evaluate_candidate_promotion(
             baseline_metrics=base_metrics,
             candidate_metrics=cand_metrics,
             reasons=pair_reasons or ["no_scheduled_paired_tasks"],
+        )
+
+    comparability_reasons = _check_promotion_comparability(base_sched, cand_sched)
+    if comparability_reasons:
+        return CandidatePromotionDecision(
+            promoted=False,
+            classification=PromotionClassification.INSUFFICIENT_EVIDENCE,
+            non_inferiority_passed=False,
+            epsilon=cfg.epsilon,
+            paired_tasks=len(paired),
+            baseline_quality=base_metrics.suite_quality,
+            candidate_quality=cand_metrics.suite_quality,
+            quality_delta=cand_metrics.suite_quality - base_metrics.suite_quality,
+            baseline_metrics=base_metrics,
+            candidate_metrics=cand_metrics,
+            reasons=comparability_reasons,
         )
 
     ci = paired_task_bootstrap_ci(

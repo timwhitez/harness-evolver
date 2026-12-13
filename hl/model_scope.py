@@ -21,14 +21,25 @@ MODEL_SCOPE_KEYS = (
 
 def model_config_from_trial(trial: Any) -> dict[str, str]:
     metadata = getattr(trial, "metadata", {}) or {}
+    if isinstance(metadata, dict) and metadata.get("model_identity_conflict") is True:
+        return {}
+    model_used = str(getattr(trial, "model_used", "") or "")
+    if model_used == "multiple":
+        return {}
     raw = metadata.get("model_config") if isinstance(metadata, dict) else {}
-    return normalize_model_config(raw or {}, fallback_model=getattr(trial, "model_used", ""))
+    return normalize_model_config(raw or {}, fallback_model=model_used)
 
 
 def model_scope_from_trial(trial: Any) -> str:
+    metadata = getattr(trial, "metadata", {}) or {}
+    if isinstance(metadata, dict) and metadata.get("model_identity_conflict") is True:
+        return ""
+    model_used = str(getattr(trial, "model_used", "") or "")
+    if model_used == "multiple":
+        return ""
     return model_scope_from_config(
-        (getattr(trial, "metadata", {}) or {}).get("model_config", {}),
-        fallback_model=getattr(trial, "model_used", ""),
+        metadata.get("model_config", {}) if isinstance(metadata, dict) else {},
+        fallback_model=model_used,
     )
 
 

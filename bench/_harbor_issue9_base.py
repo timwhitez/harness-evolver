@@ -8,6 +8,7 @@ reward data in Harbor's result artifacts.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -945,10 +946,46 @@ class HarborRunner:
                 ),
             )
 
-        score, verifier_output, verifier_logs = self._score_from_harbor_trial(selected, job_path)
+        (
+            score,
+            verified,
+            verifier_output,
+            verifier_logs,
+            invalid_reward_reason,
+        ) = self._parse_harbor_verifier_result(selected, job_path)
         exception = selected.get("exception_info")
-        verified = selected.get("verifier_result") is not None
-        status = self._status_from_harbor(score, verified, exception, returncode)
+        model_conflict_reason = self._model_identity_conflict_reason(agent_config, selected)
+        incomplete_reasons = self._incomplete_job_reasons(
+            job_result,
+            task_id=task_id,
+            unique_all_trials=trial_results,
+            task_attempts=[
+                result
+                for result in trial_results
+                if isinstance(result, dict)
+                and self._trial_result_matches_task(result, task_id)
+            ],
+            agent_config=agent_config,
+        )
+        if invalid_reward_reason:
+            verified = False
+            score = 0.0
+            status = TrialStatus.ERROR
+        elif model_conflict_reason:
+            verified = False
+            status = TrialStatus.ERROR
+        elif incomplete_reasons:
+            verified = False
+            status = (
+                TrialStatus.RUNNING
+                if any(
+                    r.startswith(("job_has_running_trials", "job_has_pending_trials"))
+                    for r in incomplete_reasons
+                )
+                else TrialStatus.UNVERIFIED
+            )
+        else:
+            status = self._status_from_harbor(score, verified, exception, returncode)
         trial_name = selected.get("trial_name") or job_path.name
         task_name = selected.get("task_name") or task_id
         trial_dir = job_path / trial_name
@@ -957,6 +994,12 @@ class HarborRunner:
         token_usage = self._token_usage(selected)
         trial_metrics = self._trial_metrics(selected, token_usage)
         errors: list[str] = []
+        if invalid_reward_reason:
+            errors.append(invalid_reward_reason)
+        if model_conflict_reason:
+            errors.append(model_conflict_reason)
+        if incomplete_reasons:
+            errors.append("Harbor job is incomplete: " + "; ".join(incomplete_reasons))
         if stderr and returncode != 0:
             errors.append(stderr)
         if exception:
@@ -1007,7 +1050,17 @@ class HarborRunner:
             "agent_info": selected.get("agent_info"),
             "model_config": self._model_config_metadata(agent_config, selected),
             "task_metadata": self._task_metadata(selected),
-            "raw_rewards": (selected.get("verifier_result") or {}).get("rewards"),
+            "raw_rewards": (
+                selected.get("verifier_result").get("rewards")
+                if isinstance(selected.get("verifier_result"), dict)
+                else None
+            ),
+            "invalid_verifier_reward": bool(invalid_reward_reason),
+            "invalid_verifier_reward_reason": invalid_reward_reason,
+            "model_identity_conflict": bool(model_conflict_reason),
+            "model_identity_conflict_reason": model_conflict_reason,
+            "job_incomplete": bool(incomplete_reasons),
+            "job_incomplete_reasons": incomplete_reasons,
             "verifier_logs": verifier_logs,
             "verifier_infra_error": verifier_infra_error,
             "agent_exception_type": (
@@ -1031,9 +1084,7 @@ class HarborRunner:
             )
             or len(trial_results),
             "trial_metrics": trial_metrics,
-            "token_usage_observation": ((selected.get("agent_result") or {}).get("metadata") or {}).get(
-                "token_usage_observation", {"schema": "legacy", "status": "unknown"}
-            ),
+            "token_usage_observation": self._token_usage_observation(selected),
         }
         metadata.update(
             self._environment_exception_evidence(exception, trial_dir=trial_dir)
@@ -1285,7 +1336,28 @@ class HarborRunner:
             "goal_path",
             "memory_path",
         ]
-        return {key: agent_config.get(key) for key in keys if key in agent_config}
+        kwargs = {key: agent_config.get(key) for key in keys if key in agent_config}
+        agent_name = str(agent_config.get("agent") or "hl-worker")
+        if agent_name == "hl-worker":
+            raw_api = agent_config.get("api")
+            if raw_api is not None and str(raw_api).strip():
+                kwargs["api"] = str(raw_api).strip()
+            raw_prev = agent_config.get("previous_errors")
+            if raw_prev:
+                from bench._harbor_adapter_issue16_base import (
+                    sanitize_worker_previous_errors,
+                )
+
+                sanitized = sanitize_worker_previous_errors(
+                    raw_prev,
+                    task_id=str(agent_config.get("_task_id_for_previous_errors") or ""),
+                )
+                if sanitized:
+                    kwargs["previous_errors"] = json.dumps(
+                        sanitized,
+                        separators=(",", ":"),
+                    )
+        return kwargs
 
     def _agent_env(self, agent_config: dict[str, Any]) -> dict[str, Any]:
         env: dict[str, Any] = {}
@@ -2084,28 +2156,234 @@ class HarborRunner:
                 results.append(data)
         return results
 
-    def _score_from_harbor_trial(
+    @staticmethod
+    def _parse_reward_value(value: Any) -> tuple[float | None, str | None]:
+        if isinstance(value, bool):
+            return None, f"Invalid Harbor verifier reward: boolean {value!r} is not allowed"
+        if not isinstance(value, (int, float)):
+            return (
+                None,
+                f"Invalid Harbor verifier reward: expected finite number in [0, 1], got {type(value).__name__}",
+            )
+        try:
+            parsed = float(value)
+        except (OverflowError, TypeError, ValueError) as exc:
+            return None, f"Invalid Harbor verifier reward: {type(exc).__name__}"
+        if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
+            return (
+                None,
+                f"Invalid Harbor verifier reward: value {value!r} is outside finite range [0.0, 1.0]",
+            )
+        return parsed, None
+
+    def _parse_harbor_verifier_result(
         self, trial: dict[str, Any], job_path: Path
-    ) -> tuple[float, str, str]:
+    ) -> tuple[float, bool, str, str, str]:
         trial_name = trial.get("trial_name")
         verifier_logs = self._read_verifier_logs(job_path, trial_name)
-        rewards = (trial.get("verifier_result") or {}).get("rewards") or {}
-        if rewards:
+        verifier_result = trial.get("verifier_result")
+        if verifier_result is None:
+            if trial_name:
+                reward_path = job_path / trial_name / "verifier" / "reward.txt"
+                if reward_path.exists():
+                    text = reward_path.read_text(errors="replace").strip()
+                    return 0.0, False, text, verifier_logs, ""
+            return 0.0, False, "", verifier_logs, ""
+        if not isinstance(verifier_result, dict):
+            return (
+                0.0,
+                False,
+                repr(verifier_result)[:4000],
+                verifier_logs,
+                f"Invalid Harbor verifier_result: expected object, got {type(verifier_result).__name__}",
+            )
+        rewards = verifier_result.get("rewards")
+        if rewards is not None and not isinstance(rewards, dict):
+            return (
+                0.0,
+                False,
+                repr(rewards)[:4000],
+                verifier_logs,
+                f"Invalid Harbor verifier rewards: expected object, got {type(rewards).__name__}",
+            )
+        if isinstance(rewards, dict) and rewards:
+            serialized = json.dumps(rewards, indent=2, default=str)
             if "reward" in rewards:
-                return float(rewards["reward"]), json.dumps(rewards, indent=2), verifier_logs
-            numeric = [float(value) for value in rewards.values() if isinstance(value, int | float)]
-            if numeric:
-                return sum(numeric) / len(numeric), json.dumps(rewards, indent=2), verifier_logs
+                parsed, err = self._parse_reward_value(rewards["reward"])
+                if err is not None:
+                    return 0.0, False, serialized, verifier_logs, err
+                assert parsed is not None
+                return parsed, True, serialized, verifier_logs, ""
+            parsed_values: list[float] = []
+            for key, raw_value in rewards.items():
+                parsed, err = self._parse_reward_value(raw_value)
+                if err is not None:
+                    return 0.0, False, serialized, verifier_logs, f"{err} (key={key!r})"
+                assert parsed is not None
+                parsed_values.append(parsed)
+            if parsed_values:
+                return sum(parsed_values) / len(parsed_values), True, serialized, verifier_logs, ""
 
         if trial_name:
             reward_path = job_path / trial_name / "verifier" / "reward.txt"
             if reward_path.exists():
                 text = reward_path.read_text(errors="replace").strip()
                 try:
-                    return float(text), text, verifier_logs
+                    raw_float = float(text)
                 except ValueError:
-                    return 0.0, text, verifier_logs
-        return 0.0, "", verifier_logs
+                    return (
+                        0.0,
+                        False,
+                        text,
+                        verifier_logs,
+                        f"Invalid Harbor reward.txt value: {text!r}",
+                    )
+                parsed, err = self._parse_reward_value(raw_float)
+                if err is not None:
+                    return 0.0, False, text, verifier_logs, err
+                assert parsed is not None
+                return parsed, True, text, verifier_logs, ""
+        return 0.0, True, "", verifier_logs, ""
+
+    def _score_from_harbor_trial(
+        self, trial: dict[str, Any], job_path: Path
+    ) -> tuple[float, str, str]:
+        score, _verified, verifier_output, verifier_logs, _err = (
+            self._parse_harbor_verifier_result(trial, job_path)
+        )
+        return score, verifier_output, verifier_logs
+
+    @staticmethod
+    def _token_usage_observation(trial: dict[str, Any]) -> dict[str, Any]:
+        agent_result = trial.get("agent_result")
+        agent_meta = agent_result.get("metadata") if isinstance(agent_result, dict) else {}
+        obs = agent_meta.get("token_usage_observation") if isinstance(agent_meta, dict) else None
+        if isinstance(obs, dict):
+            return dict(obs)
+        return {"schema": "legacy", "status": "unknown"}
+
+    @staticmethod
+    def _normalize_model_id_for_comparison(model: str, provider: str = "") -> str:
+        text = str(model or "").strip()
+        if not text:
+            return ""
+        for prefix in ("openai/responses/", "azure/responses/"):
+            if text.lower().startswith(prefix):
+                return text[len(prefix) :].strip()
+        if "/" in text:
+            head, tail = text.split("/", 1)
+            norm_prov = str(provider or "").strip().lower()
+            if head.lower() in {norm_prov, "openai", "openai_compatible", "anthropic", "azure", "azure_openai"}:
+                return tail.strip()
+        return text
+
+    @classmethod
+    def _observed_model_identity(cls, trial: dict[str, Any]) -> tuple[str, str]:
+        agent_info = trial.get("agent_info")
+        if not isinstance(agent_info, dict):
+            return "", ""
+        model_info = agent_info.get("model_info")
+        if not isinstance(model_info, dict):
+            return "", ""
+        provider = str(model_info.get("provider") or "").strip().lower()
+        name = str(model_info.get("name") or "").strip()
+        if not provider and "/" in name:
+            head, tail = name.split("/", 1)
+            provider = head.strip().lower()
+            name = tail.strip()
+        return provider, name
+
+    @classmethod
+    def _providers_compatible(cls, configured: str, observed: str) -> bool:
+        c = configured.strip().lower()
+        o = observed.strip().lower()
+        if not c or not o or c == o:
+            return True
+        if {c, o} <= {"openai", "openai_compatible"}:
+            return True
+        if {c, o} <= {"azure", "azure_openai"}:
+            return True
+        return False
+
+    @classmethod
+    def _model_identity_conflict_reason(
+        cls,
+        agent_config: dict[str, Any] | None,
+        trial: dict[str, Any],
+    ) -> str:
+        if not isinstance(agent_config, dict):
+            return ""
+        obs_provider, obs_model = cls._observed_model_identity(trial)
+        if not obs_provider and not obs_model:
+            return ""
+        cfg_provider = str(agent_config.get("provider") or "").strip().lower()
+        cfg_model = str(agent_config.get("model") or "").strip()
+        if cfg_model and obs_model:
+            norm_cfg = cls._normalize_model_id_for_comparison(cfg_model, cfg_provider)
+            norm_obs = cls._normalize_model_id_for_comparison(obs_model, obs_provider)
+            if norm_cfg != norm_obs:
+                return (
+                    f"Configured model {cfg_model!r} conflicts with recorded Harbor "
+                    f"attempt model {obs_model!r}"
+                )
+        if cfg_provider and obs_provider and not cls._providers_compatible(cfg_provider, obs_provider):
+            return (
+                f"Configured provider {cfg_provider!r} conflicts with recorded Harbor "
+                f"attempt provider {obs_provider!r}"
+            )
+        return ""
+
+    @staticmethod
+    def _incomplete_job_reasons(
+        job_result: dict[str, Any] | None,
+        *,
+        task_id: str,
+        unique_all_trials: list[dict[str, Any]],
+        task_attempts: list[dict[str, Any]],
+        agent_config: dict[str, Any] | None,
+    ) -> list[str]:
+        reasons: list[str] = []
+        cfg_attempts = (
+            agent_config.get("n_attempts") if isinstance(agent_config, dict) else None
+        )
+        if (
+            isinstance(cfg_attempts, int)
+            and not isinstance(cfg_attempts, bool)
+            and cfg_attempts > 0
+            and len(task_attempts) < cfg_attempts
+        ):
+            reasons.append(f"incomplete_configured_attempts:{len(task_attempts)}<{cfg_attempts}")
+
+        if not isinstance(job_result, dict):
+            return reasons
+
+        stats = job_result.get("stats") if isinstance(job_result.get("stats"), dict) else {}
+        single_task_job = (
+            len(unique_all_trials) > 0 and len(task_attempts) == len(unique_all_trials)
+        )
+        if single_task_job:
+            for key, label in (
+                ("n_running_trials", "job_has_running_trials"),
+                ("n_pending_trials", "job_has_pending_trials"),
+                ("n_cancelled_trials", "job_has_cancelled_trials"),
+            ):
+                val = stats.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    reasons.append(f"{label}:{val}")
+            if "finished_at" in job_result and job_result.get("finished_at") is None:
+                reasons.append("job_finished_at_is_null")
+            n_total = job_result.get("n_total_trials")
+            if isinstance(n_total, int) and not isinstance(n_total, bool) and n_total > 0:
+                if len(task_attempts) < n_total:
+                    reasons.append(f"incomplete_task_attempts:{len(task_attempts)}<{n_total}")
+                n_completed = stats.get("n_completed_trials")
+                if (
+                    isinstance(n_completed, int)
+                    and not isinstance(n_completed, bool)
+                    and n_completed < n_total
+                ):
+                    reasons.append(f"incomplete_job_completed_trials:{n_completed}<{n_total}")
+        return reasons
 
     def _read_verifier_logs(self, job_path: Path, trial_name: str | None) -> str:
         if not trial_name:

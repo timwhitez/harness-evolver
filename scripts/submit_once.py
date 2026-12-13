@@ -187,8 +187,15 @@ def _exit_code(result, dry_run: bool) -> int:
         return 0
     if not result.eligible:
         return 1
-    if result.attempted and result.returncode not in (None, 0):
-        return int(result.returncode or 1)
+    if getattr(result, "outcome_unknown", False):
+        return 1
+    if result.attempted:
+        if result.upload_skipped:
+            return 0
+        if result.returncode not in (None, 0):
+            return int(result.returncode or 1)
+        if not result.submitted:
+            return 1
     return 0
 
 
@@ -204,6 +211,15 @@ def _result_payload(result, args: argparse.Namespace, config) -> dict[str, Any]:
         "returncode": result.returncode,
         "upload_skipped": result.upload_skipped,
         "terminal": result.terminal,
+        "intent_persisted": bool(getattr(result, "intent_persisted", False)),
+        "outcome_unknown": bool(getattr(result, "outcome_unknown", False)),
+        "result_persistence_failed": bool(
+            getattr(result, "result_persistence_failed", False)
+        ),
+        "result_persisted": bool(
+            result.attempted
+            and not getattr(result, "result_persistence_failed", False)
+        ),
         "evidence": result.evidence,
         "dry_run": args.dry_run,
         "harbor_upload": config.harbor_upload,

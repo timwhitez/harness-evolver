@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shlex
 import subprocess
 import sys
@@ -202,6 +203,11 @@ def main() -> int:
         default=0,
         help="Deterministic seed for the held-in/held-out partition.",
     )
+    parser.add_argument(
+        "--receipt-path",
+        default=None,
+        help="Optional JSON receipt file recording lane, model scope, snapshot counts, and test outcome.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -298,36 +304,75 @@ def main() -> int:
     snapshots = _select_regression_snapshots(snapshots, args)
 
     if not snapshots:
-        if args.dry_run and skipped_snapshots:
-            print(
-                json.dumps(
-                    {
-                        "lane": args.lane,
-                        "snapshot_status": args.snapshot_status,
-                        "model_scope": model_scope,
-                        "cap_audit_only": args.cap,
-                        "regression_selection_cap_stop_condition": False,
-                        "regression_snapshot_count_stop_condition": False,
-                        "task_concurrency": args.task_concurrency,
-                        "docker_concurrency_budget": docker_concurrency_budget,
-                        "commands": [],
-                        "skipped_snapshots": [
-                            {
-                                "task_id": snapshot.task_id,
-                                "validation_status": snapshot.validation_status,
-                                "invalidation_reason": snapshot.invalidation_reason,
-                                "model_scope": snapshot.model_scope,
-                            }
-                            for snapshot in skipped_snapshots
-                        ],
-                        "project_test_command": (
-                            args.project_test_command if args.lane == "full" else None
-                        ),
-                    },
-                    indent=2,
+        if args.dry_run:
+            if skipped_snapshots:
+                print(
+                    json.dumps(
+                        {
+                            "lane": args.lane,
+                            "snapshot_status": args.snapshot_status,
+                            "model_scope": model_scope,
+                            "cap_audit_only": args.cap,
+                            "regression_selection_cap_stop_condition": False,
+                            "regression_snapshot_count_stop_condition": False,
+                            "task_concurrency": args.task_concurrency,
+                            "docker_concurrency_budget": docker_concurrency_budget,
+                            "matched_snapshots": 0,
+                            "commands": [],
+                            "skipped_snapshots": [
+                                {
+                                    "task_id": snapshot.task_id,
+                                    "validation_status": snapshot.validation_status,
+                                    "invalidation_reason": snapshot.invalidation_reason,
+                                    "model_scope": snapshot.model_scope,
+                                }
+                                for snapshot in skipped_snapshots
+                            ],
+                            "project_test_command": (
+                                args.project_test_command if args.lane == "full" else None
+                            ),
+                        },
+                        indent=2,
+                    )
                 )
-            )
+            else:
+                print("No regression snapshots found.")
             return 0
+
+        project_tests_ran = False
+        project_tests_passed: bool | None = None
+        if args.lane == "full":
+            project_tests_ran = True
+            completed = subprocess.run(shlex.split(args.project_test_command))
+            project_tests_passed = completed.returncode == 0
+            if completed.returncode != 0:
+                _write_regression_receipt(
+                    args.receipt_path,
+                    lane=args.lane,
+                    model_scope=model_scope,
+                    snapshot_status=args.snapshot_status,
+                    matched_snapshots=0,
+                    snapshots_verified=False,
+                    no_comparable_snapshots=True,
+                    project_tests_ran=True,
+                    project_tests_passed=False,
+                    returncode=completed.returncode,
+                )
+                print(f"Project test command failed: {args.project_test_command}")
+                return completed.returncode
+
+        _write_regression_receipt(
+            args.receipt_path,
+            lane=args.lane,
+            model_scope=model_scope,
+            snapshot_status=args.snapshot_status,
+            matched_snapshots=0,
+            snapshots_verified=False,
+            no_comparable_snapshots=True,
+            project_tests_ran=project_tests_ran,
+            project_tests_passed=project_tests_passed,
+            returncode=0,
+        )
         print("No regression snapshots found.")
         return 0
 
@@ -426,6 +471,18 @@ def main() -> int:
             failed.append((snapshot.task_id, validation))
 
     if failed:
+        _write_regression_receipt(
+            args.receipt_path,
+            lane=args.lane,
+            model_scope=model_scope,
+            snapshot_status=args.snapshot_status,
+            matched_snapshots=len(snapshots),
+            snapshots_verified=False,
+            no_comparable_snapshots=False,
+            project_tests_ran=False,
+            project_tests_passed=None,
+            returncode=1,
+        )
         print("Regressions detected:")
         for task_id, validation in failed:
             kind = validation.failure_kind or "snapshot_validation_failed"
@@ -433,14 +490,74 @@ def main() -> int:
             print(f"- {task_id} [{kind}]: {detail}")
         return 1
 
+    project_tests_ran = False
+    project_tests_passed = None
     if args.lane == "full":
+        project_tests_ran = True
         completed = subprocess.run(shlex.split(args.project_test_command))
+        project_tests_passed = completed.returncode == 0
         if completed.returncode != 0:
+            _write_regression_receipt(
+                args.receipt_path,
+                lane=args.lane,
+                model_scope=model_scope,
+                snapshot_status=args.snapshot_status,
+                matched_snapshots=len(snapshots),
+                snapshots_verified=True,
+                no_comparable_snapshots=False,
+                project_tests_ran=True,
+                project_tests_passed=False,
+                returncode=completed.returncode,
+            )
             print(f"Project test command failed: {args.project_test_command}")
             return completed.returncode
 
+    _write_regression_receipt(
+        args.receipt_path,
+        lane=args.lane,
+        model_scope=model_scope,
+        snapshot_status=args.snapshot_status,
+        matched_snapshots=len(snapshots),
+        snapshots_verified=True,
+        no_comparable_snapshots=False,
+        project_tests_ran=project_tests_ran,
+        project_tests_passed=project_tests_passed,
+        returncode=0,
+    )
     print(f"Regression lane {args.lane} passed for {len(snapshots)} snapshot(s).")
     return 0
+
+
+def _write_regression_receipt(
+    receipt_path: str | None,
+    *,
+    lane: str,
+    model_scope: str,
+    snapshot_status: str,
+    matched_snapshots: int,
+    snapshots_verified: bool,
+    no_comparable_snapshots: bool,
+    project_tests_ran: bool,
+    project_tests_passed: bool | None,
+    returncode: int,
+) -> None:
+    if not receipt_path:
+        return
+    path = Path(receipt_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "lane": lane,
+        "model_scope": model_scope,
+        "snapshot_status": snapshot_status,
+        "matched_snapshots": matched_snapshots,
+        "snapshots_verified": snapshots_verified,
+        "no_comparable_snapshots": no_comparable_snapshots,
+        "project_tests_ran": project_tests_ran,
+        "project_tests_passed": project_tests_passed,
+        "returncode": returncode,
+        "completed_at": time.time(),
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def record_snapshot_from_trial(
@@ -451,10 +568,20 @@ def record_snapshot_from_trial(
     from hl.model_scope import model_config_from_trial, model_scope_from_trial
 
     trial = memory.get_trial(trial_id)
-    if not trial.verified or trial.status != TrialStatus.PASSED or trial.score < 1.0:
+    metadata = trial.metadata if isinstance(trial.metadata, dict) else {}
+    if (
+        not trial.verified
+        or trial.status != TrialStatus.PASSED
+        or isinstance(trial.score, bool)
+        or not math.isfinite(trial.score)
+        or trial.score < 1.0
+        or trial.score > 1.0
+        or metadata.get("model_identity_conflict") is True
+        or trial.model_used == "multiple"
+    ):
         raise SystemExit(
-            "Refusing to create regression snapshot from non-passing or unverified "
-            f"trial {trial_id!r}: status={trial.status.value}, "
+            "Refusing to create regression snapshot from non-passing, unverified, "
+            f"or model-conflicting trial {trial_id!r}: status={trial.status.value}, "
             f"score={trial.score}, verified={trial.verified}"
         )
 

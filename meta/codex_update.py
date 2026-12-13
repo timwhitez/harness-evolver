@@ -51,6 +51,8 @@ class CodexRunResult:
     record_path: str = ""
     summary_path: str = ""
     validation_results_path: str = ""
+    rolled_back: bool = False
+    rollback_attempted: bool = False
 
 
 def _blocking_reasons(findings: list[Any]) -> list[Any]:
@@ -126,6 +128,7 @@ class CodexUpdateEngine(UpdateEngine):
         self.reviewer = PatchReviewer(repo_root=self.repo_root)
         self._last_run: CodexRunResult | None = None
         self._accepted_run_stack: list[CodexRunResult] = []
+        self._rolled_back_diff_paths: set[Path] = set()
 
     def analyze_failures(
         self,
@@ -487,8 +490,11 @@ class CodexUpdateEngine(UpdateEngine):
                 commands=effective_validation_commands,
                 run_dir=run_dir,
             )
+        rollback_attempted = False
+        rolled_back = False
         if review.changed_files and not review.accepted:
-            review = self._rollback_rejected_delta(review, diff_path)
+            rollback_attempted = True
+            review, rolled_back = self._rollback_rejected_delta(review, diff_path)
         record_path, summary_path = self._write_update_records(
             run_dir=run_dir,
             packet=packet,
@@ -510,6 +516,8 @@ class CodexUpdateEngine(UpdateEngine):
             record_path=str(record_path),
             summary_path=str(summary_path),
             validation_results_path=str(validation_results_path or ""),
+            rolled_back=rolled_back,
+            rollback_attempted=rollback_attempted,
         )
         self._write_review(run_dir, review, exit_code=completed.returncode)
         self._last_run = result
@@ -517,42 +525,175 @@ class CodexUpdateEngine(UpdateEngine):
             self._accepted_run_stack.append(result)
         return result
 
+    def _normalized_diff_key(self, diff_path: str | Path) -> Path | None:
+        raw = str(diff_path or "").strip()
+        if not raw:
+            return None
+        path = Path(raw)
+        if not path.is_absolute():
+            path = (self.repo_root / path).resolve()
+        else:
+            path = path.resolve()
+        return path
+
+    @staticmethod
+    def _packet_id_from_run(run: CodexRunResult) -> str:
+        for raw in (run.diff_path, run.packet_path, run.events_path, run.summary_path):
+            if not raw:
+                continue
+            parent = Path(raw).parent.name
+            if parent.startswith("codex_packet_"):
+                return parent
+            if parent:
+                return parent
+        return ""
+
     def _rollback_rejected_delta(
         self,
         review: PatchReviewResult,
         diff_path: Path,
-    ) -> PatchReviewResult:
+    ) -> tuple[PatchReviewResult, bool]:
         try:
             has_diff = bool(diff_path.read_text().strip())
         except OSError:
             has_diff = False
         if not has_diff:
-            return review
-        rolled_back = self.reviewer.rollback(diff_path)
+            return review, False
+        diff_key = self._normalized_diff_key(diff_path)
+        if diff_key is not None and diff_key in self._rolled_back_diff_paths:
+            rolled_back = True
+        else:
+            rolled_back = self.reviewer.rollback(diff_path, patch_direction="forward")
+            if rolled_back and diff_key is not None:
+                self._rolled_back_diff_paths.add(diff_key)
         findings = report_contract.ViolationCollector(review.violations)
         if rolled_back:
             findings.add("update.rollback_applied", "rolled back rejected Codex delta")
         else:
             findings.add("update.rollback_failed", "failed to roll back rejected Codex delta")
-        return PatchReviewResult(
-            accepted=False,
-            changed_files=review.changed_files,
-            violations=findings.violations,
+        return (
+            PatchReviewResult(
+                accepted=False,
+                changed_files=review.changed_files,
+                violations=findings.violations,
+            ),
+            rolled_back,
         )
 
     def rollback_last(self) -> bool:
         if self._last_run is None:
             return False
-        return self.reviewer.rollback(self._last_run.diff_path)
+        diff_key = self._normalized_diff_key(self._last_run.diff_path)
+        if self._last_run.rolled_back or (
+            diff_key is not None and diff_key in self._rolled_back_diff_paths
+        ):
+            self._last_run.rolled_back = True
+            return True
+        if self._last_run.rollback_attempted:
+            return False
+        rolled_back = self.reviewer.rollback(
+            self._last_run.diff_path,
+            patch_direction="forward",
+        )
+        if rolled_back:
+            self._last_run.rolled_back = True
+            if diff_key is not None:
+                self._rolled_back_diff_paths.add(diff_key)
+            if self._last_run in self._accepted_run_stack:
+                self._accepted_run_stack.remove(self._last_run)
+        return rolled_back
 
     def rollback_last_accepted(self) -> bool:
         if not self._accepted_run_stack:
             return False
-        run = self._accepted_run_stack.pop()
-        return self.reviewer.rollback(run.diff_path)
+        run = self._accepted_run_stack[-1]
+        diff_key = self._normalized_diff_key(run.diff_path)
+        if run.rolled_back or (
+            diff_key is not None and diff_key in self._rolled_back_diff_paths
+        ):
+            run.rolled_back = True
+            self._accepted_run_stack.pop()
+            return True
+        rolled_back = self.reviewer.rollback(run.diff_path, patch_direction="forward")
+        if rolled_back:
+            run.rolled_back = True
+            if diff_key is not None:
+                self._rolled_back_diff_paths.add(diff_key)
+            self._accepted_run_stack.pop()
+        return rolled_back
+
+    def rollback_accepted(
+        self,
+        *,
+        packet_id: str = "",
+        diff_path: str | Path = "",
+    ) -> bool:
+        """Roll back a specific accepted Codex update bound by packet/diff identity.
+
+        Never pops an unrelated accepted patch off the top of the stack. If a
+        later accepted patch depends on the target diff, ``git apply --check -R``
+        rejects the rollback without mutating the worktree or dropping stack
+        entries.
+        """
+        target_packet_id = str(packet_id or "").strip()
+        target_diff_raw = str(diff_path or "").strip()
+        target_diff_key = self._normalized_diff_key(target_diff_raw)
+
+        if not target_packet_id and not target_diff_raw:
+            return self.rollback_last_accepted()
+
+        # Match against the accepted run stack by exact diff path first, then packet_id.
+        matched_index: int | None = None
+        for idx in range(len(self._accepted_run_stack) - 1, -1, -1):
+            candidate = self._accepted_run_stack[idx]
+            cand_diff_key = self._normalized_diff_key(candidate.diff_path)
+            cand_packet_id = self._packet_id_from_run(candidate)
+            if target_diff_key is not None and cand_diff_key is not None:
+                if cand_diff_key == target_diff_key:
+                    matched_index = idx
+                    break
+            elif target_packet_id and cand_packet_id and cand_packet_id == target_packet_id:
+                matched_index = idx
+                break
+
+        if matched_index is not None:
+            run = self._accepted_run_stack[matched_index]
+            run_diff_key = self._normalized_diff_key(run.diff_path)
+            if run.rolled_back or (
+                run_diff_key is not None and run_diff_key in self._rolled_back_diff_paths
+            ):
+                run.rolled_back = True
+                self._accepted_run_stack.pop(matched_index)
+                return True
+            rolled_back = self.reviewer.rollback(run.diff_path, patch_direction="forward")
+            if rolled_back:
+                run.rolled_back = True
+                if run_diff_key is not None:
+                    self._rolled_back_diff_paths.add(run_diff_key)
+                self._accepted_run_stack.pop(matched_index)
+            return rolled_back
+
+        # Not present in the in-memory stack (e.g., resumed campaign): roll back
+        # only the explicitly supplied diff_path, never an unrelated stack entry.
+        if target_diff_raw:
+            return self.rollback_diff(target_diff_raw)
+        return False
 
     def rollback_diff(self, diff_path: str | Path) -> bool:
-        return self.reviewer.rollback(diff_path)
+        diff_key = self._normalized_diff_key(diff_path)
+        if diff_key is not None and diff_key in self._rolled_back_diff_paths:
+            return True
+        path_obj = Path(diff_path)
+        if not path_obj.exists():
+            return False
+        rolled_back = self.reviewer.rollback(path_obj, patch_direction="forward")
+        if rolled_back and diff_key is not None:
+            self._rolled_back_diff_paths.add(diff_key)
+            for idx in range(len(self._accepted_run_stack) - 1, -1, -1):
+                if self._normalized_diff_key(self._accepted_run_stack[idx].diff_path) == diff_key:
+                    self._accepted_run_stack[idx].rolled_back = True
+                    self._accepted_run_stack.pop(idx)
+        return rolled_back
 
     def _write_schema(self, packet: CodexWorkPacket, path: Path) -> Path:
         path.write_text(json.dumps(packet.expected_report_schema, indent=2))

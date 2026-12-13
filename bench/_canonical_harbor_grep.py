@@ -217,7 +217,11 @@ class HarborGrepTool(_CanonicalHarborPathMixin, _base.HarborGrepTool):
         output = result.stdout or ""
         error = result.stderr or ""
 
-        unavailable = _base._terminal_environment_unavailable_text(output, error)
+        unavailable = _base._terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _base._terminal_environment_unavailable_result(
                 output=output,

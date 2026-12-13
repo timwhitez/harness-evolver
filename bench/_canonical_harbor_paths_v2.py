@@ -216,7 +216,11 @@ class _SecureHarborMixin(_CanonicalHarborPathMixin):
         error = result.stderr or (
             "" if result.return_code == 0 else f"exit code: {result.return_code}"
         )
-        unavailable = _base._terminal_environment_unavailable_text(output, error)
+        unavailable = _base._terminal_environment_unavailable_text(
+            output,
+            error,
+            return_code=result.return_code,
+        )
         if unavailable:
             return _base._terminal_environment_unavailable_result(
                 output=output,

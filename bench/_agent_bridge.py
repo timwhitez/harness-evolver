@@ -59,6 +59,13 @@ class HLAgent:
     trajectory: list[dict[str, Any]] = field(default_factory=list)
     token_usage: dict[str, int] = field(default_factory=dict)
     todo_store: TodoStore = field(default_factory=TodoStore)
+    _last_task_id: str | None = field(default=None, init=False, repr=False)
+    _last_todo_store_id: int | None = field(default=None, init=False, repr=False)
+    _last_todo_snapshot: tuple[tuple[str, str, str], ...] | None = field(
+        default=None,
+        init=False,
+        repr=False,
+    )
     trajectory_event_sink: Callable[[dict[str, Any]], None] | None = None
     completion_blockers: list[str] = field(default_factory=list)
     _active_process: subprocess.Popen[str] | None = field(
@@ -181,6 +188,11 @@ class HLAgent:
                     self.turn_count, "partial")},
             )
         finally:
+            self._last_task_id = str(task_context.get("task_id") or "unknown")
+            self._last_todo_store_id = id(self.todo_store)
+            self._last_todo_snapshot = tuple(
+                (item.id, item.content, item.status) for item in self.todo_store.items
+            )
             with self._process_lock:
                 if self._run_cancellation is cancellation:
                     self._run_cancellation = None
@@ -227,7 +239,40 @@ class HLAgent:
         self.trajectory = []
         self.token_usage = {}
         self.completion_blockers = []
+        self._prepare_task_todo_store(task_context)
         self._configure_goal_tool(task_context)
+
+    def _prepare_task_todo_store(self, task_context: dict[str, Any]) -> None:
+        current_task_id = str(task_context.get("task_id") or "unknown")
+        previous_store = self.todo_store
+        current_snapshot = tuple(
+            (item.id, item.content, item.status) for item in self.todo_store.items
+        )
+        caller_prepopulated = (
+            self._last_todo_store_id is not None
+            and (
+                id(self.todo_store) != self._last_todo_store_id
+                or current_snapshot != self._last_todo_snapshot
+            )
+        )
+        switching_tasks = (
+            self._last_task_id is not None
+            and not caller_prepopulated
+            and (current_task_id != self._last_task_id or current_task_id == "unknown")
+        )
+        if switching_tasks:
+            self.todo_store = TodoStore()
+
+        for tool_name in ("todo_read", "todo_write"):
+            tool = self.tool_registry.get(tool_name)
+            if tool is None or not hasattr(tool, "store"):
+                continue
+            if (
+                switching_tasks
+                or caller_prepopulated
+                or getattr(tool, "store", None) is previous_store
+            ):
+                tool.store = self.todo_store
 
     def _run_rust_core(
         self,

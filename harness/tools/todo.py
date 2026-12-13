@@ -25,20 +25,36 @@ class TodoStore:
     items: list[TodoItem] = field(default_factory=list)
 
     def replace(self, raw_items: list[dict[str, Any]]) -> None:
+        if not isinstance(raw_items, list):
+            raise ValueError("todo items must be a list of objects")
         items: list[TodoItem] = []
         in_progress = 0
         for idx, raw in enumerate(raw_items, start=1):
+            if not isinstance(raw, dict):
+                raise ValueError("each todo item must be an object")
             status = raw.get("status", "pending")
-            if status not in ("pending", "in_progress", "completed"):
+            if not isinstance(status, str) or status not in ("pending", "in_progress", "completed"):
                 raise ValueError(f"invalid todo status: {status}")
             if status == "in_progress":
                 in_progress += 1
-            content = str(raw.get("content") or "").strip()
+            raw_content = raw.get("content")
+            if not isinstance(raw_content, str):
+                raise ValueError(
+                    f"todo content must be a non-empty string, got {type(raw_content).__name__}"
+                )
+            content = raw_content.strip()
             if not content:
                 raise ValueError("todo content cannot be empty")
+            raw_id = raw.get("id")
+            if raw_id is None:
+                item_id = str(idx)
+            elif isinstance(raw_id, str):
+                item_id = raw_id.strip() or str(idx)
+            else:
+                raise ValueError(f"todo id must be a string, got {type(raw_id).__name__}")
             items.append(
                 TodoItem(
-                    id=str(raw.get("id") or idx),
+                    id=item_id,
                     content=content,
                     status=status,
                 )
@@ -125,5 +141,8 @@ class TodoWriteTool(ToolDef):
         return ToolResult(
             success=True,
             output=f"todo list updated ({len(self.store.items)} item(s))",
-            metadata={"blocking": self.store.has_blocking_items()},
+            metadata={
+                "blocking": self.store.has_blocking_items(),
+                "items": [item.__dict__ for item in self.store.items],
+            },
         )

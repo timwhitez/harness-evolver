@@ -8,7 +8,13 @@ arithmetic-mean policy instead of silently selecting the first result.
 
 from __future__ import annotations
 
-from bench.usage import usage_coverage, compatible_usage_totals, USAGE_SCHEMA
+from bench.usage import (
+    USAGE_SCHEMA,
+    aggregate_usage_observation,
+    compatible_usage_totals,
+    exact_aggregate_usage_totals,
+    usage_coverage,
+)
 from bench.worker_metrics import aggregate_worker_metrics
 
 from collections import Counter
@@ -84,14 +90,18 @@ class HarborRunner(_base.HarborRunner):
         trial_results = job_result.get("trial_results") or []
         if not trial_results:
             trial_results = self._load_trial_results_from_subdirs(job_path)
-        matching = [
+        unique_all_trials, _, _ = self._deduplicate_trial_results(
+            [r for r in trial_results if isinstance(r, dict)]
+        )
+        raw_matching = [
             result
             for result in trial_results
             if isinstance(result, dict)
             and self._trial_result_matches_task(result, task_id)
         ]
-        if len(matching) <= 1:
-            return super().parse_job_dir(
+        matching, dup_deduped, dup_conflicts = self._deduplicate_trial_results(raw_matching)
+        if len(matching) <= 1 and not dup_conflicts:
+            single = super().parse_job_dir(
                 job_path,
                 task_id=task_id,
                 returncode=returncode,
@@ -100,6 +110,10 @@ class HarborRunner(_base.HarborRunner):
                 wall_time=wall_time,
                 agent_config=agent_config,
             )
+            if dup_deduped > 0:
+                single.metadata["duplicate_trial_results_deduplicated"] = dup_deduped
+                single.metadata["attempts_observed_for_task"] = len(matching)
+            return single
 
         ordered_raw = sorted(matching, key=self._attempt_sort_key)
         attempts: list[_base.TrialResult] = []
@@ -126,14 +140,55 @@ class HarborRunner(_base.HarborRunner):
             job_path=job_path,
             task_id=task_id,
             result_path=result_path,
-            total_result_count=len(trial_results),
-            status_counts=self._job_status_counts(job_result, trial_results),
+            total_result_count=len(unique_all_trials),
+            status_counts=self._job_status_counts(job_result, unique_all_trials),
             returncode=returncode,
             stdout=stdout,
             stderr=stderr,
             wall_time=wall_time,
             agent_config=agent_config,
+            job_result=job_result,
+            unique_all_trials=unique_all_trials,
+            duplicate_deduped=dup_deduped,
+            duplicate_conflicts=dup_conflicts,
         )
+
+    @staticmethod
+    def _deduplicate_trial_results(
+        records: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int, list[str]]:
+        """Deduplicate exact duplicate trial_results entries by trial_name.
+
+        Identical duplicates are collapsed once; conflicting payloads sharing
+        the same ``trial_name`` are flagged so aggregation fails closed.
+        """
+        unique: list[dict[str, Any]] = []
+        seen_by_name: dict[str, str] = {}
+        seen_nameless: set[str] = set()
+        deduped = 0
+        conflicts: list[str] = []
+        for record in records:
+            canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+            trial_name = str(record.get("trial_name") or "").strip()
+            if trial_name:
+                if trial_name in seen_by_name:
+                    if seen_by_name[trial_name] == canonical:
+                        deduped += 1
+                        continue
+                    conflicts.append(
+                        f"conflicting_duplicate_trial_name:{trial_name}"
+                    )
+                    unique.append(record)
+                    continue
+                seen_by_name[trial_name] = canonical
+                unique.append(record)
+            else:
+                if canonical in seen_nameless:
+                    deduped += 1
+                    continue
+                seen_nameless.add(canonical)
+                unique.append(record)
+        return unique, deduped, conflicts
 
     def _select_trial_result(
         self,
@@ -175,6 +230,10 @@ class HarborRunner(_base.HarborRunner):
         stderr: str,
         wall_time: float,
         agent_config: dict[str, Any] | None,
+        job_result: dict[str, Any] | None = None,
+        unique_all_trials: list[dict[str, Any]] | None = None,
+        duplicate_deduped: int = 0,
+        duplicate_conflicts: list[str] | None = None,
     ) -> _base.TrialResult:
         attempt_count = len(attempts)
         score = sum(float(attempt.score) for attempt in attempts) / attempt_count
@@ -184,18 +243,83 @@ class HarborRunner(_base.HarborRunner):
             for attempt in attempts
         )
         aggregate_verified = verified_count == attempt_count
-        aggregate_status = self._aggregate_status(attempts, aggregate_verified)
+
+        observed_identities = [
+            self._observed_model_identity(raw) for raw in raw_attempts
+        ]
+        distinct_observed_identities = sorted(
+            {ident for ident in observed_identities if ident != ("", "")}
+        )
+        mixed_present_and_missing_model = (
+            bool(distinct_observed_identities)
+            and any(ident == ("", "") for ident in observed_identities)
+        )
+        attempt_config_conflicts = [
+            reason
+            for raw in raw_attempts
+            if (reason := self._model_identity_conflict_reason(agent_config, raw))
+        ]
+        model_identity_conflict = (
+            len(distinct_observed_identities) > 1
+            or mixed_present_and_missing_model
+            or bool(attempt_config_conflicts)
+            or any(
+                bool(attempt.metadata.get("model_identity_conflict"))
+                for attempt in attempts
+            )
+        )
+        if len(distinct_observed_identities) > 1:
+            model_conflict_reason = "multiple_attempt_models_in_task_aggregate"
+        elif mixed_present_and_missing_model:
+            model_conflict_reason = "mixed_present_and_missing_attempt_models"
+        elif attempt_config_conflicts:
+            model_conflict_reason = attempt_config_conflicts[0]
+        else:
+            model_conflict_reason = ""
+
+        incomplete_reasons = self._incomplete_job_reasons(
+            job_result,
+            task_id=task_id,
+            unique_all_trials=(
+                unique_all_trials if unique_all_trials is not None else raw_attempts
+            ),
+            task_attempts=raw_attempts,
+            agent_config=agent_config,
+        )
+        dup_conflicts = list(duplicate_conflicts or [])
+
+        if model_identity_conflict or dup_conflicts:
+            aggregate_verified = False
+            aggregate_status = _base.TrialStatus.ERROR
+        elif incomplete_reasons:
+            aggregate_verified = False
+            aggregate_status = (
+                _base.TrialStatus.RUNNING
+                if any(
+                    r.startswith(("job_has_running_trials", "job_has_pending_trials"))
+                    for r in incomplete_reasons
+                )
+                else _base.TrialStatus.UNVERIFIED
+            )
+        else:
+            aggregate_status = self._aggregate_status(attempts, aggregate_verified)
+
+        token_usage_obs = aggregate_usage_observation(attempts)
+        coverage = usage_coverage(attempts)
 
         token_usage: dict[str, int] = {}
         for attempt in attempts:
             for key, value in attempt.token_usage.items():
-                if isinstance(value, int):
+                if isinstance(value, int) and not isinstance(value, bool):
                     token_usage[key] = token_usage.get(key, 0) + value
 
-        token_usage = {key: value for key, value in token_usage.items()
-                       if all(key in attempt.token_usage for attempt in attempts)}
+        token_usage = {
+            key: value
+            for key, value in token_usage.items()
+            if all(key in attempt.token_usage for attempt in attempts)
+        }
 
-        token_usage = compatible_usage_totals(attempts, token_usage)
+        token_usage = exact_aggregate_usage_totals(attempts, token_usage, token_usage_obs)
 
         metric_totals: dict[str, int | float] = {}
         for attempt in attempts:
@@ -289,23 +413,48 @@ class HarborRunner(_base.HarborRunner):
             bool(attempt.metadata.get("verifier_infra_error")) for attempt in attempts
         )
 
+        if model_identity_conflict:
+            error_log.append(
+                f"Conflicting model identities across task attempts: {model_conflict_reason}"
+            )
+        if dup_conflicts:
+            error_log.append(
+                "Conflicting duplicate Harbor trial_results: " + "; ".join(dup_conflicts)
+            )
+        if incomplete_reasons:
+            error_log.append(
+                "Harbor job is incomplete: " + "; ".join(incomplete_reasons)
+            )
+
         unique_models = sorted({attempt.model_used for attempt in attempts if attempt.model_used})
         unique_domains = sorted({attempt.task_domain.value for attempt in attempts})
         unique_difficulties = sorted(
             {attempt.task_difficulty.value for attempt in attempts}
         )
         safe_task_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id).strip("_") or "task"
-        if len(unique_models) == 1:
+        if len(unique_models) == 1 and not mixed_present_and_missing_model:
             aggregate_model = unique_models[0]
         elif unique_models:
             aggregate_model = "multiple"
         else:
             aggregate_model = ""
 
+        aggregate_model_config = (
+            {}
+            if model_identity_conflict
+            else self._model_config_metadata(agent_config, raw_attempts[0])
+        )
+
         metadata: dict[str, Any] = {
             "harbor_returncode": returncode,
             "job_result_path": str(result_path),
-            "model_config": self._model_config_metadata(agent_config, raw_attempts[0]),
+            "model_config": aggregate_model_config,
+            "model_identity_conflict": model_identity_conflict,
+            "model_identity_conflict_reason": model_conflict_reason,
+            "duplicate_trial_results_deduplicated": duplicate_deduped,
+            "duplicate_attempt_conflicts": dup_conflicts,
+            "job_incomplete": bool(incomplete_reasons),
+            "job_incomplete_reasons": incomplete_reasons,
             "task_metadata": self._task_metadata(raw_attempts[0]),
             "harbor_trial_result_count": total_result_count,
             "job_result_status_counts": status_counts,
@@ -328,14 +477,8 @@ class HarborRunner(_base.HarborRunner):
             "verifier_infra_error": all_verifier_infra,
             "timeout_phase": aggregate_timeout_phase,
             "trial_metrics": metric_totals,
-            "token_usage_coverage": usage_coverage(attempts),
-            "token_usage_observation": {
-                "schema": usage_coverage(attempts)["schema"],
-                "status": "legacy_or_mixed" if usage_coverage(attempts)["schema"] != USAGE_SCHEMA
-                else "complete" if all(
-                    {"input", "cache", "output"} <= attempt.token_usage.keys() for attempt in attempts
-                ) else "incomplete",
-            },
+            "token_usage_coverage": coverage,
+            "token_usage_observation": token_usage_obs,
             "attempt_metric_totals": metric_totals,
             "attempt_models": unique_models,
             "attempt_domains": unique_domains,

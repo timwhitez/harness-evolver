@@ -58,7 +58,17 @@ for directory, dirnames, filenames in os.walk(root, followlinks=False):
         if prohibited(str(resolved)):
             raise SystemExit(73)
 
-for candidate in root.glob(pattern):
+def _iter_candidates(root_path: Path, glob_pattern: str):
+    yield from root_path.glob(glob_pattern)
+    # Match Python 3.13+/3.14 pathlib and Bash globstar semantics consistently
+    # across supported Python 3.11+ runtimes: a terminal ``**`` without a
+    # trailing slash matches both directories and files recursively, whereas an
+    # explicit trailing ``**/`` matches directories only.
+    if glob_pattern == "**" or glob_pattern.endswith("/**"):
+        yield from root_path.glob(f"{glob_pattern}/*")
+
+
+for candidate in _iter_candidates(root, pattern):
     resolved = candidate.resolve(strict=True)
     if resolved != root and root not in resolved.parents:
         raise SystemExit(73)
@@ -142,7 +152,11 @@ class HarborGlobTool(_CanonicalHarborPathMixin, _base.HarborGlobTool):
             output = result.stdout or ""
             error = result.stderr or ""
 
-        unavailable = _base._terminal_environment_unavailable_text(output, error)
+        unavailable = (
+            _base._terminal_environment_unavailable_text(output, error)
+            if result.return_code != 0
+            else ""
+        )
         if unavailable:
             return _base._terminal_environment_unavailable_result(
                 output=output,

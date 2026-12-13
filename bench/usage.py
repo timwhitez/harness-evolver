@@ -66,15 +66,120 @@ def normalize_worker_usage(usage: Any) -> tuple[dict[str, int], dict[str, Any]]:
 def usage_coverage(trials) -> dict[str, Any]:
     """Label observed aggregate subtotals; never reconstruct legacy counters."""
     trials = list(trials)
-    schemas = {trial.metadata.get("token_usage_observation", {}).get("schema", "legacy")
-               for trial in trials}
+    schemas = {
+        (trial.metadata.get("token_usage_observation") or {}).get("schema", "legacy")
+        if isinstance(trial.metadata.get("token_usage_observation"), dict)
+        else "legacy"
+        for trial in trials
+    }
+    observed_subtotals: dict[str, int] = {}
+    for key in ("input", "cache", "output"):
+        values = [
+            trial.token_usage[key]
+            for trial in trials
+            if isinstance(trial.token_usage.get(key), int)
+            and not isinstance(trial.token_usage.get(key), bool)
+            and trial.token_usage[key] >= 0
+        ]
+        if values:
+            observed_subtotals[key] = sum(values)
     return {
         "schema": next(iter(schemas)) if len(schemas) == 1 else "mixed_or_empty",
         "trials": len(trials),
         "known_trials": {key: sum(key in trial.token_usage for trial in trials)
                          for key in ("input", "cache", "output")},
+        "observed_subtotals": observed_subtotals,
         "totals_are_observed_subtotals": True,
     }
+
+
+def aggregate_usage_observation(trials) -> dict[str, Any]:
+    """Propagate upstream usage observation status across attempts without upgrading."""
+    trials = list(trials)
+    coverage = usage_coverage(trials)
+    schema = coverage["schema"]
+    observed_subtotals = dict(coverage.get("observed_subtotals") or {})
+    if not trials:
+        return {
+            "schema": "mixed_or_empty",
+            "status": "unknown",
+            "unknown_fields": ["cache", "input", "output"],
+            "diagnostics": ["no_attempts"],
+            "observed_subtotals": {},
+        }
+
+    diagnostics: set[str] = set()
+    unknown_fields: set[str] = set()
+    attempt_statuses: list[str] = []
+    for trial in trials:
+        raw_obs = trial.metadata.get("token_usage_observation")
+        obs = raw_obs if isinstance(raw_obs, dict) else {}
+        status = str(obs.get("status") or "unknown")
+        attempt_statuses.append(status)
+        for item in obs.get("diagnostics") or []:
+            if str(item).strip():
+                diagnostics.add(str(item).strip())
+        raw_unknown = obs.get("unknown_fields")
+        if isinstance(raw_unknown, list):
+            for field in raw_unknown:
+                if str(field).strip():
+                    unknown_fields.add(str(field).strip())
+        for key in ("input", "cache", "output"):
+            val = trial.token_usage.get(key)
+            if not (isinstance(val, int) and not isinstance(val, bool) and val >= 0):
+                unknown_fields.add(key)
+                diagnostics.add(f"missing_{key}")
+
+    if schema != USAGE_SCHEMA:
+        return {
+            "schema": schema,
+            "status": "legacy_or_mixed",
+            "unknown_fields": sorted(unknown_fields),
+            "diagnostics": sorted(diagnostics),
+            "observed_subtotals": observed_subtotals,
+        }
+
+    if any(status == "invalid" for status in attempt_statuses):
+        agg_status = "invalid"
+        if not unknown_fields:
+            unknown_fields.update({"input", "cache", "output"})
+        diagnostics.add("attempt_usage_invalid")
+    elif any(status == "incomplete" for status in attempt_statuses) or unknown_fields:
+        agg_status = "incomplete"
+        if not unknown_fields:
+            unknown_fields.update({"input", "cache", "output"})
+            diagnostics.add("attempt_usage_incomplete")
+    elif any(status != "complete" for status in attempt_statuses):
+        agg_status = "unknown"
+        if not unknown_fields:
+            unknown_fields.update({"input", "cache", "output"})
+        diagnostics.add("attempt_usage_status_unknown")
+    else:
+        agg_status = "complete"
+
+    return {
+        "schema": USAGE_SCHEMA,
+        "status": agg_status,
+        "unknown_fields": sorted(unknown_fields),
+        "diagnostics": sorted(diagnostics),
+        "observed_subtotals": observed_subtotals,
+    }
+
+
+def exact_aggregate_usage_totals(
+    trials,
+    totals: dict[str, int],
+    observation: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """Return exact aggregate totals, dropping fields marked unknown upstream."""
+    compatible = compatible_usage_totals(trials, totals)
+    obs = observation if isinstance(observation, dict) else aggregate_usage_observation(trials)
+    if obs.get("schema") != USAGE_SCHEMA:
+        return compatible
+    unknown = set(obs.get("unknown_fields") or [])
+    if not unknown:
+        return compatible
+    return {key: value for key, value in compatible.items() if key not in unknown}
 
 
 def compatible_usage_totals(trials, totals):

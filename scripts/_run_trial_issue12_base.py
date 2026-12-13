@@ -348,6 +348,7 @@ def resolve_agent_config(
     _reject_timeout_resource_overrides(args, parser)
     model = getattr(args, "model", None)
     provider = getattr(args, "provider", None)
+    api = None
     base_url = getattr(args, "base_url", None)
     api_key_env = getattr(args, "api_key_env", None)
     reasoning_effort = getattr(args, "reasoning_effort", None)
@@ -371,6 +372,7 @@ def resolve_agent_config(
             worker = models.get_role(worker_role)
             model = _prefer_explicit(model, worker.model)
             provider = _prefer_explicit(provider, worker.provider)
+            api = worker.api
             base_url = _prefer_explicit(base_url, worker.base_url)
             api_key_env = _prefer_explicit(api_key_env, worker.api_key_env)
             reasoning_effort = _prefer_explicit(reasoning_effort, worker.reasoning.effort)
@@ -404,6 +406,7 @@ def resolve_agent_config(
         "worker_role": worker_role,
         "model": model,
         "provider": provider,
+        "api": api,
         "base_url": base_url,
         "api_key_env": api_key_env,
         "reasoning_effort": reasoning_effort,

@@ -41,7 +41,10 @@ def _fixture(root: Path) -> None:
 
 
 def _primary(root: Path, pattern: str) -> list[str]:
-    return sorted({str(candidate.resolve()) for candidate in root.glob(pattern)})
+    matches = {str(candidate.resolve()) for candidate in root.glob(pattern)}
+    if pattern == "**" or pattern.endswith("/**"):
+        matches.update(str(candidate.resolve()) for candidate in root.glob(f"{pattern}/*"))
+    return sorted(matches)
 
 
 def _run_fallback(

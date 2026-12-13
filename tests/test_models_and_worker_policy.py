@@ -1256,7 +1256,9 @@ def test_worker_records_terminal_environment_unavailable_as_hard_environment_evi
     agent = HLAgent()
     agent.max_turns = 10
     agent.tool_registry.unregister("grep")
-    agent.tool_registry.register(_StaticTool("grep", True, 'service "main" is not running'))
+    agent.tool_registry.register(
+        _StaticTool("grep", False, "", error='service "main" is not running')
+    )
 
     result = agent.run("finish task", {"task_id": "task-a"})
 

@@ -185,3 +185,5 @@ class RegressionSnapshot(BaseModel):
     last_regression_wall_time_seconds: float = 0.0
     regression_cooldown_until: datetime | None = None
     regression_cooldown_reason: str = ""
+    pending_candidate: dict[str, Any] | None = None
+    previous_stable_snapshot: dict[str, Any] | None = None

@@ -259,6 +259,7 @@ class HarborGrepTool(_canonical.HarborGrepTool):
         unavailable = _canonical._base._terminal_environment_unavailable_text(
             stdout,
             stderr,
+            return_code=result.return_code,
         )
         if unavailable:
             return _canonical._base._terminal_environment_unavailable_result(

@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -47,6 +49,7 @@ from hl.goals import (
 from hl.memory import FileSystemMemory
 from hl.model_scope import model_config_from_trial, model_scope_from_trial
 from hl.regression_split import is_holdout_task, partition_holdout_tasks
+from hl.task_identity import DatasetTaskResolver
 from hl.system import HeuristicSystem
 from hl.types import (
     CandidatePromotionDecision,
@@ -98,8 +101,57 @@ class HLLoop:
     regression_holdout_fraction: float = 0.0
     regression_holdout_seed: int = 0
 
+    # Campaign/run identity for collision-free summary persistence across
+    # independent loops sharing a single FileSystemMemory.
+    campaign_id: str = ""
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    resumed_summary_ids: dict[int, str] = field(default_factory=dict)
+    _owned_summary_ids: set[str] = field(default_factory=set, repr=False)
+
     def __post_init__(self):
         self.system.set_memory(self.memory)
+
+    def _allocate_summary_id(self) -> str:
+        resumed = self.resumed_summary_ids.pop(self.iteration, None)
+        if resumed:
+            self._owned_summary_ids.add(resumed)
+            return resumed
+
+        safe_campaign = re.sub(
+            r"[^A-Za-z0-9._-]+",
+            "_",
+            str(self.campaign_id or "").strip(),
+        ).strip("._-")
+        base = (
+            f"{safe_campaign}__summary_{self.iteration:03d}"
+            if safe_campaign
+            else f"summary_{self.iteration:03d}"
+        )
+
+        def _exists_on_disk(candidate_id: str) -> bool:
+            if candidate_id in self._owned_summary_ids:
+                return False
+            if hasattr(self.memory, "summary_exists"):
+                try:
+                    return bool(self.memory.summary_exists(candidate_id))
+                except Exception:
+                    return False
+            summaries_dir = getattr(self.memory, "summaries_dir", None)
+            if summaries_dir is not None:
+                return (Path(summaries_dir) / f"{candidate_id}.json").exists()
+            return False
+
+        if not _exists_on_disk(base):
+            self._owned_summary_ids.add(base)
+            return base
+
+        candidate = f"{base}__{self.run_id}"
+        suffix = 1
+        while _exists_on_disk(candidate):
+            suffix += 1
+            candidate = f"{base}__{self.run_id}_{suffix}"
+        self._owned_summary_ids.add(candidate)
+        return candidate
 
     def run_iteration(
         self,
@@ -121,7 +173,7 @@ class HLLoop:
         if task_concurrency < 1:
             raise ValueError("task_concurrency must be positive")
         self.iteration += 1
-        summary_id = f"summary_{self.iteration:03d}"
+        summary_id = self._allocate_summary_id()
 
         # ── 1. Run ──
         run_specs: list[tuple[int, str, str, dict[str, Any]]] = []
@@ -242,9 +294,19 @@ class HLLoop:
                     self._track_pending_update_baseline(summary, results)
                     self._save_regression_snapshots(results, summary.summary_id)
                 else:
-                    if update_result.review.changed_files and hasattr(
-                        self.system.update_engine,
-                        "rollback_last",
+                    already_handled_rollback = bool(
+                        getattr(update_result, "rollback_attempted", False)
+                        or getattr(update_result, "rolled_back", False)
+                        or any(
+                            getattr(v, "code", "")
+                            in {"update.rollback_applied", "update.rollback_failed"}
+                            for v in getattr(update_result.review, "violations", []) or []
+                        )
+                    )
+                    if (
+                        not already_handled_rollback
+                        and update_result.review.changed_files
+                        and hasattr(self.system.update_engine, "rollback_last")
                     ):
                         self.system.update_engine.rollback_last()
                     self.memory.save_component_lesson(
@@ -612,13 +674,22 @@ class HLLoop:
             if (
                 trial.status != TrialStatus.PASSED
                 or not trial.verified
+                or isinstance(trial.score, bool)
+                or not math.isfinite(trial.score)
                 or trial.score < 1.0
+                or trial.score > 1.0
             ):
+                continue
+            metadata = trial.metadata if isinstance(trial.metadata, dict) else {}
+            if metadata.get("model_identity_conflict") is True or trial.model_used == "multiple":
+                continue
+            model_scope = model_scope_from_trial(trial)
+            if trial.model_used and not model_scope:
                 continue
             snapshot = RegressionSnapshot(
                 task_id=trial.task_id,
                 harness_version=trial.harness_version or self.system.version,
-                model_scope=model_scope_from_trial(trial),
+                model_scope=model_scope,
                 scope_config=model_config_from_trial(trial),
                 component_hashes={
                     name: version.content_hash
@@ -635,6 +706,24 @@ class HLLoop:
                 source_summary_id=summary_id,
                 validation_status="pending",
             )
+            existing = None
+            if hasattr(self.memory, "get_regression_snapshot"):
+                try:
+                    existing = self.memory.get_regression_snapshot(
+                        trial.task_id,
+                        model_scope=model_scope,
+                    )
+                except TypeError:
+                    existing = self.memory.get_regression_snapshot(trial.task_id)
+            if existing is not None and existing.validation_status == "stable":
+                # Keep the existing stable baseline intact until the candidate
+                # passes all post-update validation gates.
+                existing.pending_candidate = snapshot.model_dump(
+                    mode="json",
+                    exclude={"pending_candidate", "previous_stable_snapshot"},
+                )
+                self.memory.save_regression(trial.task_id, existing)
+                continue
             self.memory.save_regression(trial.task_id, snapshot)
 
     def _track_pending_update_baseline(
@@ -892,6 +981,34 @@ class TwoSpeedFunnelResult:
     held_out_decision: CandidatePromotionDecision | None = None
     reasons: list[str] = field(default_factory=list)
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "promoted": self.promoted,
+            "stopped_at_stage": self.stopped_at_stage,
+            "preflight": self.preflight.to_dict() if self.preflight is not None else None,
+            "diagnostic_slice_tasks": list(self.diagnostic_slice_tasks),
+            "held_out_tasks": list(self.held_out_tasks),
+            "diagnostic_slice_ran": self.diagnostic_slice_ran,
+            "held_out_ran": self.held_out_ran,
+            "diagnostic_trial_ids": [
+                str(getattr(t, "trial_id", "") or "") for t in self.diagnostic_trials
+            ],
+            "held_out_trial_ids": [
+                str(getattr(t, "trial_id", "") or "") for t in self.held_out_trials
+            ],
+            "diagnostic_decision": (
+                self.diagnostic_decision.model_dump(mode="json")
+                if self.diagnostic_decision is not None
+                else None
+            ),
+            "held_out_decision": (
+                self.held_out_decision.model_dump(mode="json")
+                if self.held_out_decision is not None
+                else None
+            ),
+            "reasons": list(self.reasons),
+        }
+
 
 def _default_worker_tool_registry() -> Any:
     from harness.tools.done import DoneTool
@@ -1087,15 +1204,16 @@ def audit_worker_request_preflight(
                 if schema_t != first_schema_bytes:
                     prefix_stable = False
                     reasons.append(f"unstable_tool_schema_bytes_at_turn_{turn_idx}")
-                if (
-                    first_task_bytes is not None
-                    and len(msgs) >= 2
-                    and isinstance(msgs[1], Mapping)
-                    and msgs[1].get("role") == "user"
-                    and _serialize_compact_utf8(msgs[1]) != first_task_bytes
-                ):
-                    prefix_stable = False
-                    reasons.append(f"unstable_initial_task_prefix_bytes_at_turn_{turn_idx}")
+                if first_task_bytes is not None:
+                    if len(msgs) < 2:
+                        prefix_stable = False
+                        reasons.append(f"missing_initial_task_prefix_at_turn_{turn_idx}")
+                    elif not isinstance(msgs[1], Mapping) or msgs[1].get("role") != "user":
+                        prefix_stable = False
+                        reasons.append(f"changed_initial_task_role_at_turn_{turn_idx}")
+                    elif _serialize_compact_utf8(msgs[1]) != first_task_bytes:
+                        prefix_stable = False
+                        reasons.append(f"unstable_initial_task_prefix_bytes_at_turn_{turn_idx}")
     else:
         rounds = max(2, int(simulated_turns))
         first_sys_bytes, first_schema_bytes, first_schemas = _assemble_once()
@@ -1245,6 +1363,13 @@ def _evaluate_stage_trials(
         )
         return ok, decision, reasons
 
+    if require_efficiency_promotion:
+        return (
+            False,
+            None,
+            [f"{stage_name}_insufficient_evidence:missing_baseline_for_efficiency_promotion"],
+        )
+
     metrics = compute_ratio_of_totals_efficiency(
         candidate_trials,
         token_weights=token_weights,
@@ -1259,6 +1384,89 @@ def _evaluate_stage_trials(
             [f"{stage_name}_quality_below_minimum:{metrics.suite_quality:.4f}<{min_quality:.4f}"],
         )
     return True, None, []
+
+
+def _extract_trial_task_id(trial: Any) -> str:
+    if isinstance(trial, Mapping):
+        return str(trial.get("task_id") or "").strip()
+    return str(getattr(trial, "task_id", "") or "").strip()
+
+
+def _resolve_canonical_task_list(
+    task_ids: Sequence[str],
+    resolver: DatasetTaskResolver,
+    *,
+    label: str,
+) -> tuple[list[str], list[str]]:
+    canonical_list: list[str] = []
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    errors: list[str] = []
+    for raw in task_ids:
+        text = str(raw or "").strip()
+        if not text:
+            errors.append(f"{label}:empty_task_id")
+            continue
+        resolved = resolver.resolve(text)
+        if resolved.status != "resolved" or not resolved.canonical_id:
+            errors.append(f"{label}:unresolved_task_id:{text}")
+            continue
+        cid = resolved.canonical_id
+        if cid in seen:
+            duplicates.append(cid)
+        else:
+            seen.add(cid)
+            canonical_list.append(cid)
+    if duplicates:
+        errors.append(f"{label}:duplicate_tasks:{','.join(sorted(set(duplicates)))}")
+    return canonical_list, errors
+
+
+def _validate_stage_receipt_tasks(
+    stage_name: str,
+    expected_canonical_ids: Sequence[str],
+    trials: Sequence[Any],
+    resolver: DatasetTaskResolver,
+    *,
+    role: str = "candidate",
+    forbidden_canonical_ids: set[str] | None = None,
+) -> tuple[list[str], set[str]]:
+    expected_set = set(expected_canonical_ids)
+    observed: set[str] = set()
+    duplicates: list[str] = []
+    errors: list[str] = []
+
+    for idx, trial in enumerate(trials):
+        raw_tid = _extract_trial_task_id(trial)
+        if not raw_tid:
+            errors.append(f"{stage_name}_{role}_missing_task_id_at_{idx}")
+            continue
+        resolved = resolver.resolve(raw_tid)
+        if resolved.status != "resolved" or not resolved.canonical_id:
+            errors.append(f"{stage_name}_{role}_unresolved_task_id:{raw_tid}")
+            continue
+        cid = resolved.canonical_id
+        if cid in observed:
+            duplicates.append(cid)
+        observed.add(cid)
+
+    if duplicates:
+        errors.append(
+            f"{stage_name}_{role}_duplicate_tasks:{','.join(sorted(set(duplicates)))}"
+        )
+    if forbidden_canonical_ids:
+        reused = sorted(observed & forbidden_canonical_ids)
+        if reused:
+            errors.append(
+                f"{stage_name}_{role}_cross_stage_task_reuse:{','.join(reused)}"
+            )
+    missing = sorted(expected_set - observed)
+    if missing:
+        errors.append(f"{stage_name}_{role}_missing_tasks:{','.join(missing)}")
+    unexpected = sorted(observed - expected_set)
+    if unexpected:
+        errors.append(f"{stage_name}_{role}_unexpected_tasks:{','.join(unexpected)}")
+    return errors, observed
 
 
 def run_two_speed_validation_funnel(
@@ -1311,7 +1519,26 @@ def run_two_speed_validation_funnel(
         diag_list = list(diagnostic_slice_tasks or [])
         holdout_list = list(held_out_tasks or [])
 
-    overlap = sorted(set(diag_list) & set(holdout_list))
+    known_ids = list(diag_list) + list(holdout_list)
+    for extra_trials in (diagnostic_baseline_trials, held_out_baseline_trials):
+        if extra_trials:
+            for item in extra_trials:
+                tid = _extract_trial_task_id(item)
+                if tid:
+                    known_ids.append(tid)
+    resolver = DatasetTaskResolver.from_dataset_path(None, known_task_ids=known_ids)
+    diag_canonical, diag_id_errors = _resolve_canonical_task_list(
+        diag_list,
+        resolver,
+        label="diagnostic_slice",
+    )
+    holdout_canonical, holdout_id_errors = _resolve_canonical_task_list(
+        holdout_list,
+        resolver,
+        label="held_out_harbor",
+    )
+
+    overlap = sorted(set(diag_canonical) & set(holdout_canonical))
     holdout_contaminated = (
         sorted(
             t for t in set(diag_list)
@@ -1320,8 +1547,8 @@ def run_two_speed_validation_funnel(
         if holdout_fraction > 0
         else []
     )
-    if overlap or holdout_contaminated:
-        disjoint_reasons: list[str] = []
+    if overlap or holdout_contaminated or diag_id_errors or holdout_id_errors:
+        disjoint_reasons: list[str] = [*diag_id_errors, *holdout_id_errors]
         if overlap:
             disjoint_reasons.append("diagnostic_slice_overlaps_holdout:" + ",".join(overlap))
         if holdout_contaminated:
@@ -1371,6 +1598,42 @@ def run_two_speed_validation_funnel(
         task_instructions=task_instructions,
         task_contexts=task_contexts,
     )
+    diag_receipt_resolver = DatasetTaskResolver.from_dataset_path(
+        None,
+        known_task_ids=[*known_ids, *(_extract_trial_task_id(t) for t in diag_trials if _extract_trial_task_id(t))],
+    )
+    diag_receipt_errors, diag_observed_ids = _validate_stage_receipt_tasks(
+        "diagnostic_slice",
+        diag_canonical,
+        diag_trials,
+        diag_receipt_resolver,
+        role="candidate",
+        forbidden_canonical_ids=set(holdout_canonical),
+    )
+    if diagnostic_baseline_trials is not None:
+        base_diag_errors, _ = _validate_stage_receipt_tasks(
+            "diagnostic_slice",
+            diag_canonical,
+            diagnostic_baseline_trials,
+            diag_receipt_resolver,
+            role="baseline",
+            forbidden_canonical_ids=set(holdout_canonical),
+        )
+        diag_receipt_errors.extend(base_diag_errors)
+    if diag_receipt_errors:
+        return TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="diagnostic_slice",
+            preflight=preflight,
+            diagnostic_slice_tasks=diag_list,
+            held_out_tasks=holdout_list,
+            diagnostic_slice_ran=True,
+            held_out_ran=False,
+            diagnostic_trials=diag_trials,
+            diagnostic_decision=None,
+            reasons=diag_receipt_errors,
+        )
+
     diag_ok, diag_decision, diag_reasons = _evaluate_stage_trials(
         "diagnostic_slice",
         diag_trials,
@@ -1416,6 +1679,48 @@ def run_two_speed_validation_funnel(
         task_instructions=task_instructions,
         task_contexts=task_contexts,
     )
+    holdout_receipt_resolver = DatasetTaskResolver.from_dataset_path(
+        None,
+        known_task_ids=[
+            *known_ids,
+            *(_extract_trial_task_id(t) for t in diag_trials if _extract_trial_task_id(t)),
+            *(_extract_trial_task_id(t) for t in holdout_trials if _extract_trial_task_id(t)),
+        ],
+    )
+    holdout_receipt_errors, _ = _validate_stage_receipt_tasks(
+        "held_out_harbor",
+        holdout_canonical,
+        holdout_trials,
+        holdout_receipt_resolver,
+        role="candidate",
+        forbidden_canonical_ids=set(diag_canonical) | diag_observed_ids,
+    )
+    if held_out_baseline_trials is not None:
+        base_holdout_errors, _ = _validate_stage_receipt_tasks(
+            "held_out_harbor",
+            holdout_canonical,
+            held_out_baseline_trials,
+            holdout_receipt_resolver,
+            role="baseline",
+            forbidden_canonical_ids=set(diag_canonical) | diag_observed_ids,
+        )
+        holdout_receipt_errors.extend(base_holdout_errors)
+    if holdout_receipt_errors:
+        return TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="held_out_harbor",
+            preflight=preflight,
+            diagnostic_slice_tasks=diag_list,
+            held_out_tasks=holdout_list,
+            diagnostic_slice_ran=True,
+            held_out_ran=True,
+            diagnostic_trials=diag_trials,
+            held_out_trials=holdout_trials,
+            diagnostic_decision=diag_decision,
+            held_out_decision=None,
+            reasons=holdout_receipt_errors,
+        )
+
     holdout_ok, holdout_decision, holdout_reasons = _evaluate_stage_trials(
         "held_out_harbor",
         holdout_trials,

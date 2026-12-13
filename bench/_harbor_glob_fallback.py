@@ -146,11 +146,9 @@ case "$root" in
   */) combined="${root}${pattern}" ;;
   *) combined="${root}/$pattern" ;;
 esac
-# pathlib treats a terminal ``**`` as a recursive directory selector. Bash
-# globstar includes files unless the pattern has a trailing slash.
-case "$pattern" in
-  "**"|*/"**") combined="${combined}/" ;;
-esac
+# Terminal ``**`` without a trailing slash matches both directories and files
+# recursively, matching Python 3.13+/3.14 pathlib and our primary script.
+# Explicit trailing ``**/`` retains its slash and matches directories only.
 
 set +e
 compgen -G "$combined" | head -n 502 > "$raw"
@@ -349,9 +347,13 @@ class HarborGlobTool(_canonical.HarborGlobTool):
         )
         output = result.stdout or ""
         error = result.stderr or ""
-        unavailable = _canonical._base._terminal_environment_unavailable_text(
-            output,
-            error,
+        unavailable = (
+            _canonical._base._terminal_environment_unavailable_text(
+                output,
+                error,
+            )
+            if result.return_code != 0
+            else ""
         )
         if unavailable:
             return _canonical._base._terminal_environment_unavailable_result(
@@ -500,9 +502,13 @@ class HarborGlobTool(_canonical.HarborGlobTool):
                 },
             )
 
-        unavailable = _canonical._base._terminal_environment_unavailable_text(
-            output,
-            error,
+        unavailable = (
+            _canonical._base._terminal_environment_unavailable_text(
+                output,
+                error,
+            )
+            if result.return_code != 0
+            else ""
         )
         if unavailable:
             return _canonical._base._terminal_environment_unavailable_result(

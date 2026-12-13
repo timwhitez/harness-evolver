@@ -1068,18 +1068,34 @@ impl WorkerState {
 
     fn sync_todos_from_tool(&mut self, tool_name: &str, args: &Value, result: &ToolResponse) {
         if tool_name == "todo_write" && result.success {
-            if let Some(items) = args.get("items").and_then(Value::as_array) {
+            let source_items = result
+                .metadata
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| args.get("items").and_then(Value::as_array));
+            if let Some(items) = source_items {
                 self.todo_items = items
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, item)| {
+                        let content = match item.get("content")? {
+                            Value::String(text) => text.trim().to_string(),
+                            Value::Null | Value::Array(_) | Value::Object(_) => return None,
+                            other => other.to_string(),
+                        };
+                        if content.is_empty() {
+                            return None;
+                        }
+                        let id = match item.get("id") {
+                            Some(Value::String(text)) if !text.trim().is_empty() => {
+                                text.trim().to_string()
+                            }
+                            Some(Value::Number(num)) => num.to_string(),
+                            _ => (idx + 1).to_string(),
+                        };
                         Some(TodoItem {
-                            id: item
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| (idx + 1).to_string()),
-                            content: item.get("content")?.as_str()?.to_string(),
+                            id,
+                            content,
                             status: item
                                 .get("status")
                                 .and_then(Value::as_str)
@@ -1508,8 +1524,28 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
                     }
                     tool_result.metadata["tool_result_archive"] = archive;
                 }
-                let terminal_failure =
-                    terminal_environment_failure_text(&tool_result.error, &tool_result.output);
+                let already_marked_unavailable = tool_result
+                    .metadata
+                    .get("terminal_environment_unavailable")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let terminal_failure = if already_marked_unavailable {
+                    Some(if tool_result.error.trim().is_empty() {
+                        "TerminalBench task environment became unavailable.".to_string()
+                    } else {
+                        tool_result.error.clone()
+                    })
+                } else if !tool_result.success {
+                    terminal_environment_failure_text(&tool_result.error, "").or_else(|| {
+                        if matches!(call.name.as_str(), "bash" | "shell" | "verify") {
+                            terminal_environment_failure_text("", &tool_result.output)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 if let Some(observation) = terminal_failure {
                     tool_result.success = false;
                     tool_result.error = observation.clone();
@@ -2253,6 +2289,45 @@ fn render_task_prompt(
     join_non_empty(&sections)
 }
 
+fn sanitize_previous_error_entry(raw: &str) -> String {
+    let mut kept_clauses = Vec::new();
+    for clause in raw.split(';') {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lowered = trimmed.to_lowercase();
+        if lowered.starts_with("verifier_failure=")
+            || lowered.contains("/tests/")
+            || lowered.ends_with("/tests")
+            || lowered.contains("/solutions/")
+            || lowered.contains("/solution/")
+            || lowered.contains("terminal-bench-tasks")
+            || lowered.contains("verifier_output")
+            || lowered.contains("reward.txt")
+            || lowered.contains("test_outputs.py")
+            || lowered.contains("tests/test.sh")
+            || lowered.contains("task.toml")
+        {
+            continue;
+        }
+        let sanitized_tokens: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|token| {
+                if memory_summary_token_is_path_like(token) {
+                    "[host-path-redacted]".to_string()
+                } else {
+                    token.to_string()
+                }
+            })
+            .collect();
+        if !sanitized_tokens.is_empty() {
+            kept_clauses.push(sanitized_tokens.join(" "));
+        }
+    }
+    kept_clauses.join("; ")
+}
+
 fn previous_errors_section(task_context: &Value) -> String {
     let Some(errors) = task_context
         .get("previous_errors")
@@ -2261,14 +2336,24 @@ fn previous_errors_section(task_context: &Value) -> String {
         return String::new();
     };
     let mut lines = Vec::new();
+    let mut total_chars = 0usize;
     for item in errors {
         let text = item
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| item.to_string());
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            lines.push(format!("- {}", truncate(trimmed, 2000)));
+        let sanitized = sanitize_previous_error_entry(text.trim());
+        if sanitized.is_empty() {
+            continue;
+        }
+        let bounded = truncate(&sanitized, 500);
+        if total_chars + bounded.len() > 2400 && !lines.is_empty() {
+            break;
+        }
+        total_chars += bounded.len();
+        lines.push(format!("- {bounded}"));
+        if lines.len() >= 6 {
+            break;
         }
     }
     if lines.is_empty() {
@@ -3692,7 +3777,29 @@ fn execute_tool_call(
     let parsed_args: Result<Value, _> = serde_json::from_str(&call.arguments);
     let args = match parsed_args {
         Ok(Value::Object(map)) => Value::Object(map),
-        Ok(_) => json!({}),
+        Ok(other) => {
+            let kind = match other {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => unreachable!(),
+            };
+            return (
+                json!({}),
+                ToolResponse {
+                    success: false,
+                    output: String::new(),
+                    error: format!(
+                        "Malformed JSON arguments for tool {}: expected a JSON object matching the schema, got {}. Regenerate the tool call with a JSON object matching the schema.",
+                        call.name, kind
+                    ),
+                    duration_ms: 0.0,
+                    metadata: json!({}),
+                },
+            );
+        }
         Err(error) => {
             return (
                 json!({}),

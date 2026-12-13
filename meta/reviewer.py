@@ -91,15 +91,33 @@ class PatchReviewer(_base.PatchReviewer):
         patch_path.write_text(self.diff_text(self.changed_files()), encoding="utf-8")
         return patch_path
 
-    def rollback(self, diff_path: str | Path) -> bool:
+    def rollback(
+        self,
+        diff_path: str | Path,
+        *,
+        patch_direction: str = "auto",
+    ) -> bool:
+        if patch_direction not in {"auto", "forward", "reverse"}:
+            raise ValueError(f"Unsupported patch_direction: {patch_direction!r}")
         patch_text = Path(diff_path).read_text(encoding="utf-8")
         if not patch_text.strip():
             return False
 
         # Current patches describe baseline -> dirty state, so rollback applies
         # them in reverse. Historical callers may supply an already-reversed
-        # patch; detect that direction without mutating the repository.
-        if self._patch_applies(patch_text, reverse=True):
+        # patch; detect that direction without mutating the repository when
+        # patch_direction == "auto". When patch_direction == "forward", refuse
+        # to fall back to forward application so an already-reverted patch can
+        # never be re-applied.
+        if patch_direction == "forward":
+            if not self._patch_applies(patch_text, reverse=True):
+                return False
+            reverse_worktree = True
+        elif patch_direction == "reverse":
+            if not self._patch_applies(patch_text, reverse=False):
+                return False
+            reverse_worktree = False
+        elif self._patch_applies(patch_text, reverse=True):
             reverse_worktree = True
         elif self._patch_applies(patch_text, reverse=False):
             reverse_worktree = False
