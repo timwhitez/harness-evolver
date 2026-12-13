@@ -2432,14 +2432,20 @@ def _resolve_paired_baseline_trials(
     if not hasattr(memory, "get_trial"):
         return [], "memory_unavailable"
 
-    candidate_task_ids = [
-        str(getattr(t, "task_id", "") or "")
-        for t in candidate_trials
-        if str(getattr(t, "task_id", "") or "")
-    ]
-    baseline_by_task: dict[str, Any] = {}
-
     from hl.types import trial_is_infrastructure_failure
+
+    candidate_task_ids: list[str] = []
+    seen_candidate_tasks: set[str] = set()
+    for t in candidate_trials:
+        if trial_is_infrastructure_failure(t):
+            continue
+        tid = str(getattr(t, "task_id", "") or "")
+        if tid and tid not in seen_candidate_tasks:
+            seen_candidate_tasks.add(tid)
+            candidate_task_ids.append(tid)
+    if not candidate_task_ids:
+        return [], "no_scheduled_candidate_trials"
+    baseline_by_task: dict[str, Any] = {}
 
     def _try_load(trial_id: str) -> None:
         tid = str(trial_id or "").strip()
@@ -5299,10 +5305,15 @@ def _codex_update_decision(
     provider_fail_fast_policy: dict[str, Any] | None = None,
 ):
     def decide(*, summary: Any, failed_trials: list[Any]) -> bool:
-        try:
-            iteration = int(str(summary.summary_id).rsplit("_", 1)[-1])
-        except (TypeError, ValueError):
-            iteration = 0
+        raw_summary_id = str(getattr(summary, "summary_id", "") or "")
+        iter_match = re.search(r"summary_(\d+)", raw_summary_id)
+        if iter_match:
+            iteration = int(iter_match.group(1))
+        else:
+            try:
+                iteration = int(raw_summary_id.rsplit("_", 1)[-1])
+            except (TypeError, ValueError):
+                iteration = 0
         if (
             provider_fail_fast_policy is not None
             and _provider_fail_fast_enabled(provider_fail_fast_policy)

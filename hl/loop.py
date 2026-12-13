@@ -50,7 +50,11 @@ from hl.goals import (
 from hl.memory import FileSystemMemory
 from hl.model_scope import model_config_from_trial, model_scope_from_trial
 from hl.regression_split import is_holdout_task, partition_holdout_tasks
-from hl.task_identity import DatasetTaskResolver, resolve_trial_task_identity
+from hl.task_identity import (
+    DatasetTaskResolver,
+    _normalize_task_text,
+    resolve_trial_task_identity,
+)
 from hl.system import HeuristicSystem
 from hl.types import (
     CandidatePromotionDecision,
@@ -1738,9 +1742,12 @@ def run_two_speed_validation_funnel(
         label="held_out_harbor",
     )
 
-    overlap = sorted(set(diag_canonical) & set(holdout_canonical))
+    diag_canonical_set = set(diag_canonical)
+    holdout_canonical_set = set(holdout_canonical)
+    overlap = sorted(diag_canonical_set & holdout_canonical_set)
     # Also reject cross-stage overlap between a dataset-qualified task ID
-    # (e.g., "ds1/a") and a bare unqualified ID ("a") when no dataset disambiguates.
+    # (e.g., "ds1/a") and a bare unqualified ID ("a", "./a", " a ") when no
+    # dataset disambiguates.
     diag_bare = {
         resolver.resolve(t).bare_name or t for t in diag_list if t
     }
@@ -1750,20 +1757,36 @@ def run_two_speed_validation_funnel(
     bare_overlap = sorted(
         name
         for name in (diag_bare & holdout_bare)
-        if name in set(diag_list) or name in set(holdout_list)
+        if name in diag_canonical_set or name in holdout_canonical_set
     )
     for item in bare_overlap:
         if item not in overlap:
             overlap.append(item)
     overlap = sorted(set(overlap))
-    holdout_contaminated = (
-        sorted(
-            t for t in set(diag_list)
-            if is_holdout_task(t, fraction=holdout_fraction, seed=holdout_seed)
-        )
-        if holdout_fraction > 0
-        else []
-    )
+    holdout_contaminated: list[str] = []
+    if holdout_fraction > 0:
+        contaminated_set: set[str] = set()
+        for raw_t in diag_list:
+            if not raw_t:
+                continue
+            norm_t = _normalize_task_text(raw_t)
+            resolved_t = resolver.resolve(raw_t)
+            candidates_to_check = [raw_t]
+            if norm_t and norm_t not in candidates_to_check:
+                candidates_to_check.append(norm_t)
+            if (
+                resolved_t.status == "resolved"
+                and resolved_t.canonical_id
+                and (not resolved_t.in_dataset or "/" in norm_t)
+                and resolved_t.canonical_id not in candidates_to_check
+            ):
+                candidates_to_check.append(resolved_t.canonical_id)
+            if any(
+                is_holdout_task(candidate, fraction=holdout_fraction, seed=holdout_seed)
+                for candidate in candidates_to_check
+            ):
+                contaminated_set.add(norm_t or raw_t)
+        holdout_contaminated = sorted(contaminated_set)
     if overlap or holdout_contaminated or diag_id_errors or holdout_id_errors:
         disjoint_reasons: list[str] = [*diag_id_errors, *holdout_id_errors]
         if overlap:
