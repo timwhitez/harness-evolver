@@ -83,7 +83,10 @@ class HarborRunner(_base.HarborRunner):
                 wall_time=wall_time,
                 agent_config=agent_config,
             )
-            exact = self._matching_trial_results(trial_results, task_id)
+            exact = list(matching)
+            if dup_deduped > 0:
+                result.metadata["duplicate_trial_results_deduplicated"] = dup_deduped
+                result.metadata["attempts_observed_for_task"] = len(matching)
             if len(exact) == 1:
                 raw_single = exact[0]
                 result.metadata.update(harbor_worker_metrics(raw_single))
@@ -125,6 +128,35 @@ class HarborRunner(_base.HarborRunner):
                     result.metadata["model_config"] = {}
                     if model_conflict_reason not in result.error_log:
                         result.error_log.append(model_conflict_reason)
+                raw_exc = raw_single.get("exception_info")
+                if isinstance(raw_exc, dict) and raw_exc:
+                    exc_status = self._status_from_harbor(
+                        result.score,
+                        result.verified,
+                        raw_exc,
+                        returncode,
+                    )
+                    if exc_status == _base.TrialStatus.ERROR:
+                        result.status = _base.TrialStatus.ERROR
+                    exc_msg = str(raw_exc.get("exception_message") or raw_exc)
+                    if exc_msg and exc_msg not in result.error_log:
+                        result.error_log.append(exc_msg)
+            incomplete_reasons = self._incomplete_job_reasons(
+                None,
+                task_id=task_id,
+                unique_all_trials=unique_all_trials,
+                task_attempts=matching,
+                agent_config=agent_config,
+            )
+            if incomplete_reasons:
+                result.verified = False
+                if result.status != _base.TrialStatus.ERROR:
+                    result.status = _base.TrialStatus.UNVERIFIED
+                result.metadata["job_incomplete"] = True
+                result.metadata["job_incomplete_reasons"] = incomplete_reasons
+                msg = "Harbor job is incomplete: " + "; ".join(incomplete_reasons)
+                if msg not in result.error_log:
+                    result.error_log.append(msg)
             return result
 
         ordered_raw = sorted(matching, key=self._attempt_sort_key)

@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import posixpath
 import re
 import time
 import uuid
@@ -941,6 +942,8 @@ class HLLoop:
         require_efficiency_on_slice: bool = False,
         require_efficiency_on_holdout: bool = False,
         preflight_kwargs: Mapping[str, Any] | None = None,
+        dataset_path: str | Path | None = None,
+        task_resolver: DatasetTaskResolver | None = None,
     ) -> TwoSpeedFunnelResult:
         """Execute keyless preflight -> diagnostic slice -> disjoint held-out Harbor funnel."""
         eff_fraction = (
@@ -975,6 +978,8 @@ class HLLoop:
             require_efficiency_on_slice=require_efficiency_on_slice,
             require_efficiency_on_holdout=require_efficiency_on_holdout,
             preflight_kwargs=preflight_kwargs,
+            dataset_path=dataset_path,
+            task_resolver=task_resolver,
         )
 
 
@@ -1386,6 +1391,8 @@ def _evaluate_stage_trials(
     rate_card: Any,
     min_quality: float,
     require_efficiency_promotion: bool,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
 ) -> tuple[bool, CandidatePromotionDecision | None, list[str]]:
     if baseline_trials is not None:
         decision = evaluate_candidate_promotion(
@@ -1394,6 +1401,8 @@ def _evaluate_stage_trials(
             gate=gate,
             token_weights=token_weights,
             rate_card=rate_card,
+            dataset_path=dataset_path,
+            task_resolver=task_resolver,
         )
         if require_efficiency_promotion:
             ok = decision.promoted
@@ -1442,6 +1451,123 @@ def _extract_trial_task_id(trial: Any) -> str:
     if isinstance(trial, Mapping):
         return str(trial.get("task_id") or "").strip()
     return str(getattr(trial, "task_id", "") or "").strip()
+
+
+def _extract_trial_harbor_path(trial: Any) -> str:
+    if isinstance(trial, Mapping):
+        meta = trial.get("metadata")
+    else:
+        meta = getattr(trial, "metadata", None)
+    if not isinstance(meta, Mapping):
+        return ""
+    harbor_task_id = meta.get("harbor_task_id")
+    raw_path = ""
+    if isinstance(harbor_task_id, Mapping):
+        raw_path = str(harbor_task_id.get("path") or "").strip()
+    elif isinstance(harbor_task_id, str) and (
+        "/" in harbor_task_id or "\\" in harbor_task_id
+    ):
+        raw_path = harbor_task_id.strip()
+    if not raw_path:
+        return ""
+    normalized = posixpath.normpath(raw_path.replace("\\", "/"))
+    if normalized in {"", ".", "..", "/"} or "/" not in normalized:
+        return ""
+    return normalized
+
+
+def _build_two_speed_stage_resolver(
+    *,
+    base_resolver: DatasetTaskResolver,
+    requested_tasks: Sequence[str],
+    observed_trials: Sequence[Any],
+    dataset_path: str | Path | None,
+    explicit_resolver: DatasetTaskResolver | None,
+    known_task_ids: Sequence[str],
+) -> DatasetTaskResolver:
+    if explicit_resolver is not None:
+        return explicit_resolver
+    if base_resolver.dataset_root is not None:
+        return DatasetTaskResolver.from_dataset_path(
+            dataset_path,
+            known_task_ids=known_task_ids,
+        )
+
+    cleaned_requested = [
+        str(t or "").strip().replace("\\", "/")
+        for t in requested_tasks
+        if str(t or "").strip()
+    ]
+    if not cleaned_requested or any("/" in t for t in cleaned_requested):
+        return DatasetTaskResolver.from_dataset_path(
+            None,
+            known_task_ids=known_task_ids,
+        )
+
+    structured_paths = [
+        path for trial in observed_trials if (path := _extract_trial_harbor_path(trial))
+    ]
+    if not structured_paths:
+        return DatasetTaskResolver.from_dataset_path(
+            None,
+            known_task_ids=known_task_ids,
+        )
+
+    parent_dirs = {
+        posixpath.dirname(path)
+        for path in structured_paths
+        if posixpath.dirname(path) not in {"", ".", "/"}
+    }
+    if len(parent_dirs) != 1:
+        return DatasetTaskResolver.from_dataset_path(
+            None,
+            known_task_ids=known_task_ids,
+        )
+
+    parent_dir = next(iter(parent_dirs))
+    dataset_name = posixpath.basename(parent_dir)
+    if not dataset_name or dataset_name in {".", ".."}:
+        return DatasetTaskResolver.from_dataset_path(
+            None,
+            known_task_ids=known_task_ids,
+        )
+
+    canonical_ids: set[str] = set()
+    by_bare_dataset: dict[str, set[str]] = {}
+    by_abs_path: dict[str, str] = {}
+    by_rel_path: dict[str, str] = {}
+    by_bare_known: dict[str, set[str]] = {}
+    for bare in cleaned_requested:
+        canonical = f"{dataset_name}/{bare}"
+        canonical_ids.add(canonical)
+        by_bare_dataset.setdefault(bare, set()).add(canonical)
+        full_path = f"{parent_dir}/{bare}"
+        by_abs_path[full_path] = canonical
+        by_rel_path[full_path] = canonical
+        by_rel_path[canonical] = canonical
+        try:
+            resolved_full = posixpath.normpath(
+                str(Path(full_path).resolve()).replace("\\", "/")
+            )
+            if resolved_full and "/" in resolved_full:
+                by_abs_path[resolved_full] = canonical
+        except OSError:
+            pass
+    for raw_known in known_task_ids:
+        norm_known = posixpath.normpath(str(raw_known or "").strip().replace("\\", "/"))
+        if "/" in norm_known and norm_known not in {".", "..", "/"}:
+            bare_known = norm_known.rsplit("/", 1)[-1]
+            if bare_known:
+                by_bare_known.setdefault(bare_known, set()).add(norm_known)
+
+    return DatasetTaskResolver(
+        dataset_root=Path(parent_dir),
+        canonical_ids=canonical_ids,
+        by_bare_dataset=by_bare_dataset,
+        by_bare_known=by_bare_known,
+        by_abs_path=by_abs_path,
+        by_rel_path=by_rel_path,
+    )
 
 
 def _resolve_canonical_task_list(
@@ -1560,6 +1686,8 @@ def run_two_speed_validation_funnel(
     require_efficiency_on_slice: bool = False,
     require_efficiency_on_holdout: bool = False,
     preflight_kwargs: Mapping[str, Any] | None = None,
+    dataset_path: str | Path | None = None,
+    task_resolver: DatasetTaskResolver | None = None,
 ) -> TwoSpeedFunnelResult:
     """Run two-speed candidate validation funnel before held-out Harbor promotion.
 
@@ -1594,7 +1722,11 @@ def run_two_speed_validation_funnel(
                 tid = _extract_trial_task_id(item)
                 if tid:
                     known_ids.append(tid)
-    resolver = DatasetTaskResolver.from_dataset_path(None, known_task_ids=known_ids)
+    resolver = (
+        task_resolver
+        if task_resolver is not None
+        else DatasetTaskResolver.from_dataset_path(dataset_path, known_task_ids=known_ids)
+    )
     diag_canonical, diag_id_errors = _resolve_canonical_task_list(
         diag_list,
         resolver,
@@ -1683,26 +1815,47 @@ def run_two_speed_validation_funnel(
         task_instructions=task_instructions,
         task_contexts=task_contexts,
     )
-    diag_receipt_resolver = DatasetTaskResolver.from_dataset_path(
-        None,
-        known_task_ids=[*known_ids, *(_extract_trial_task_id(t) for t in diag_trials if _extract_trial_task_id(t))],
+    diag_stage_known_ids = [
+        *known_ids,
+        *(_extract_trial_task_id(t) for t in diag_trials if _extract_trial_task_id(t)),
+    ]
+    diag_receipt_resolver = _build_two_speed_stage_resolver(
+        base_resolver=resolver,
+        requested_tasks=[*diag_list, *holdout_list],
+        observed_trials=[
+            *diag_trials,
+            *(diagnostic_baseline_trials or ()),
+        ],
+        dataset_path=dataset_path,
+        explicit_resolver=task_resolver,
+        known_task_ids=diag_stage_known_ids,
+    )
+    diag_stage_expected, _ = _resolve_canonical_task_list(
+        diag_list,
+        diag_receipt_resolver,
+        label="diagnostic_slice",
+    )
+    diag_stage_forbidden_list, _ = _resolve_canonical_task_list(
+        holdout_list,
+        diag_receipt_resolver,
+        label="held_out_harbor",
     )
     diag_receipt_errors, diag_observed_ids = _validate_stage_receipt_tasks(
         "diagnostic_slice",
-        diag_canonical,
+        diag_stage_expected,
         diag_trials,
         diag_receipt_resolver,
         role="candidate",
-        forbidden_canonical_ids=set(holdout_canonical),
+        forbidden_canonical_ids=set(diag_stage_forbidden_list),
     )
     if diagnostic_baseline_trials is not None:
         base_diag_errors, _ = _validate_stage_receipt_tasks(
             "diagnostic_slice",
-            diag_canonical,
+            diag_stage_expected,
             diagnostic_baseline_trials,
             diag_receipt_resolver,
             role="baseline",
-            forbidden_canonical_ids=set(holdout_canonical),
+            forbidden_canonical_ids=set(diag_stage_forbidden_list),
         )
         diag_receipt_errors.extend(base_diag_errors)
     if diag_receipt_errors:
@@ -1728,6 +1881,8 @@ def run_two_speed_validation_funnel(
         rate_card=rate_card,
         min_quality=min_diagnostic_quality,
         require_efficiency_promotion=require_efficiency_on_slice,
+        dataset_path=dataset_path,
+        task_resolver=diag_receipt_resolver,
     )
     if not diag_ok:
         return TwoSpeedFunnelResult(
@@ -1764,30 +1919,55 @@ def run_two_speed_validation_funnel(
         task_instructions=task_instructions,
         task_contexts=task_contexts,
     )
-    holdout_receipt_resolver = DatasetTaskResolver.from_dataset_path(
-        None,
-        known_task_ids=[
-            *known_ids,
-            *(_extract_trial_task_id(t) for t in diag_trials if _extract_trial_task_id(t)),
-            *(_extract_trial_task_id(t) for t in holdout_trials if _extract_trial_task_id(t)),
+    holdout_stage_known_ids = [
+        *diag_stage_known_ids,
+        *(_extract_trial_task_id(t) for t in holdout_trials if _extract_trial_task_id(t)),
+    ]
+    holdout_receipt_resolver = _build_two_speed_stage_resolver(
+        base_resolver=resolver,
+        requested_tasks=[*diag_list, *holdout_list],
+        observed_trials=[
+            *diag_trials,
+            *(diagnostic_baseline_trials or ()),
+            *holdout_trials,
+            *(held_out_baseline_trials or ()),
         ],
+        dataset_path=dataset_path,
+        explicit_resolver=task_resolver,
+        known_task_ids=holdout_stage_known_ids,
     )
+    holdout_stage_expected, _ = _resolve_canonical_task_list(
+        holdout_list,
+        holdout_receipt_resolver,
+        label="held_out_harbor",
+    )
+    holdout_stage_forbidden_list, _ = _resolve_canonical_task_list(
+        diag_list,
+        holdout_receipt_resolver,
+        label="diagnostic_slice",
+    )
+    holdout_forbidden = set(holdout_stage_forbidden_list) | {
+        r.canonical_id
+        for cid in diag_observed_ids
+        if (r := holdout_receipt_resolver.resolve(cid)).status == "resolved"
+        and r.canonical_id
+    }
     holdout_receipt_errors, _ = _validate_stage_receipt_tasks(
         "held_out_harbor",
-        holdout_canonical,
+        holdout_stage_expected,
         holdout_trials,
         holdout_receipt_resolver,
         role="candidate",
-        forbidden_canonical_ids=set(diag_canonical) | diag_observed_ids,
+        forbidden_canonical_ids=holdout_forbidden,
     )
     if held_out_baseline_trials is not None:
         base_holdout_errors, _ = _validate_stage_receipt_tasks(
             "held_out_harbor",
-            holdout_canonical,
+            holdout_stage_expected,
             held_out_baseline_trials,
             holdout_receipt_resolver,
             role="baseline",
-            forbidden_canonical_ids=set(diag_canonical) | diag_observed_ids,
+            forbidden_canonical_ids=holdout_forbidden,
         )
         holdout_receipt_errors.extend(base_holdout_errors)
     if holdout_receipt_errors:
@@ -1815,6 +1995,8 @@ def run_two_speed_validation_funnel(
         rate_card=rate_card,
         min_quality=min_holdout_quality,
         require_efficiency_promotion=require_efficiency_on_holdout,
+        dataset_path=dataset_path,
+        task_resolver=holdout_receipt_resolver,
     )
     return TwoSpeedFunnelResult(
         promoted=holdout_ok,

@@ -279,6 +279,30 @@ def extract_condition_observation(source: Mapping[str, Any] | None) -> dict[str,
             extra_configs=worker_configs[1:],
             extra_model_scopes=worker_scopes[1:],
         )
+        # Also detect an explicit contradiction between trial.model_used and
+        # metadata.model_config.model when both are recorded.
+        if not worker_conflict and fallback_model and worker_dict and worker_dict.get("model"):
+            from bench._harbor_issue9_base import HarborRunner
+
+            cfg_p = str(worker_dict.get("provider") or "")
+            cfg_m = str(worker_dict.get("model") or "")
+            eff_cfg_p, norm_cfg_m = HarborRunner._canonical_model_pair(cfg_p, cfg_m)
+            eff_obs_p, norm_obs_m = HarborRunner._canonical_model_pair("", fallback_model)
+            openrouter_split = (
+                eff_cfg_p == "openrouter"
+                and eff_obs_p
+                and eff_obs_p != "openrouter"
+                and norm_cfg_m == f"{eff_obs_p}/{norm_obs_m}"
+            )
+            if not openrouter_split:
+                if norm_cfg_m and norm_obs_m and norm_cfg_m != norm_obs_m:
+                    worker_conflict = "conflicting_worker_config"
+                elif (
+                    eff_cfg_p
+                    and eff_obs_p
+                    and not HarborRunner._providers_compatible(eff_cfg_p, eff_obs_p)
+                ):
+                    worker_conflict = "conflicting_worker_config"
         if worker_conflict:
             conflicts["worker_config"] = worker_conflict
             partial["worker_config"] = worker_conflict
@@ -319,11 +343,15 @@ def extract_trial_observation(trial: Any) -> dict[str, Any]:
     if isinstance(trial, Mapping):
         metadata = trial.get("metadata") if isinstance(trial.get("metadata"), Mapping) else {}
         combined = {**dict(metadata), **dict(trial)}
+        if not str(combined.get("model_used") or "").strip():
+            meta_model = str(metadata.get("model_used") or "").strip()
+            if meta_model:
+                combined["model_used"] = meta_model
         return extract_condition_observation(combined)
     metadata = getattr(trial, "metadata", {}) or {}
     combined: dict[str, Any] = dict(metadata) if isinstance(metadata, Mapping) else {}
-    model_used = str(getattr(trial, "model_used", "") or "")
-    if model_used and "model_used" not in combined:
+    model_used = str(getattr(trial, "model_used", "") or "").strip()
+    if model_used and not str(combined.get("model_used") or "").strip():
         combined["model_used"] = model_used
     return extract_condition_observation(combined)
 

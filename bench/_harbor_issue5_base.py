@@ -310,7 +310,8 @@ class HarborRunner(_base.HarborRunner):
                 result.metadata["attempts_observed_for_task"] = len(ordered_raw)
             if incomplete_reasons:
                 result.verified = False
-                result.status = _base.TrialStatus.UNVERIFIED
+                if result.status != _base.TrialStatus.ERROR:
+                    result.status = _base.TrialStatus.UNVERIFIED
                 result.metadata["job_incomplete"] = True
                 result.metadata["job_incomplete_reasons"] = incomplete_reasons
                 msg = "Harbor job is incomplete: " + "; ".join(incomplete_reasons)

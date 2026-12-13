@@ -1197,7 +1197,11 @@ def main() -> int:
             or frontier_regression.get("rollback_applied")
             or (change_evaluation and change_evaluation.get("rollback_applied"))
         )
-        if regression_plan["post"]["enabled"] and summary.patches_applied:
+        if regression_plan["post"]["enabled"] and _summary_has_accepted_codex_update(summary):
+            accepted_rollback_target = _accepted_codex_update_summary(
+                summary,
+                diff_path=codex_update_diff_path,
+            )
             post_receipt_path: Path | None = None
             post_argv = list(regression_plan["post"]["argv"])
             if regression_lane == "full":
@@ -1216,7 +1220,7 @@ def main() -> int:
                     campaign_state,
                     memory_path,
                     args.campaign_id,
-                    summary,
+                    accepted_rollback_target,
                     status=post_result.returncode,
                     failure_marker="codex_update:rolled_back_regression_gate",
                     reason=(
@@ -1226,6 +1230,10 @@ def main() -> int:
                     ),
                 )
                 if recovered:
+                    _mark_codex_update_rolled_back(
+                        summary,
+                        "codex_update:rolled_back_regression_gate",
+                    )
                     last_codex_update_summary = None
                     _record_codex_update_event(
                         campaign_state,
@@ -1253,7 +1261,7 @@ def main() -> int:
                     campaign_state,
                     memory_path,
                     args.campaign_id,
-                    summary,
+                    accepted_rollback_target,
                     status=pending_status,
                     failure_marker="codex_update:rolled_back_pending_regression_gate",
                     reason=(
@@ -1263,6 +1271,10 @@ def main() -> int:
                     ),
                 )
                 if recovered:
+                    _mark_codex_update_rolled_back(
+                        summary,
+                        "codex_update:rolled_back_pending_regression_gate",
+                    )
                     last_codex_update_summary = None
                     _record_codex_update_event(
                         campaign_state,
@@ -1298,7 +1310,7 @@ def main() -> int:
                         campaign_state,
                         memory_path,
                         args.campaign_id,
-                        summary,
+                        accepted_rollback_target,
                         status=holdout_result.returncode,
                         failure_marker="codex_update:rolled_back_holdout_regression_gate",
                         reason=(
@@ -1310,6 +1322,10 @@ def main() -> int:
                         ),
                     )
                     if recovered:
+                        _mark_codex_update_rolled_back(
+                            summary,
+                            "codex_update:rolled_back_holdout_regression_gate",
+                        )
                         last_codex_update_summary = None
                         _record_codex_update_event(
                             campaign_state,
@@ -1337,6 +1353,7 @@ def main() -> int:
                     agent_runner=runner,
                     model_scope=agent_model_scope,
                     allowed_baseline_trial_ids=pre_post_regression_trial_ids,
+                    dataset_path=args.path if not args.dataset else None,
                     diagnostic_slice_size=getattr(
                         args,
                         "two_speed_diagnostic_slice_size",
@@ -1357,7 +1374,7 @@ def main() -> int:
                         campaign_state,
                         memory_path,
                         args.campaign_id,
-                        summary,
+                        accepted_rollback_target,
                         status=1,
                         failure_marker="codex_update:rolled_back_two_speed_validation_gate",
                         reason=(
@@ -1367,6 +1384,10 @@ def main() -> int:
                         ),
                     )
                     if recovered:
+                        _mark_codex_update_rolled_back(
+                            summary,
+                            "codex_update:rolled_back_two_speed_validation_gate",
+                        )
                         last_codex_update_summary = None
                         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
                         continue
@@ -2407,6 +2428,8 @@ def _resolve_paired_baseline_trials(
     ]
     baseline_by_task: dict[str, Any] = {}
 
+    from hl.types import trial_is_infrastructure_failure
+
     def _try_load(trial_id: str) -> None:
         tid = str(trial_id or "").strip()
         if not tid:
@@ -2414,6 +2437,13 @@ def _resolve_paired_baseline_trials(
         try:
             loaded = memory.get_trial(tid)
         except (FileNotFoundError, OSError, ValueError):
+            return
+        if trial_is_infrastructure_failure(loaded):
+            return
+        meta = getattr(loaded, "metadata", None) or {}
+        if isinstance(meta, Mapping) and meta.get("model_identity_conflict"):
+            return
+        if str(getattr(loaded, "model_used", "") or "").strip().lower() == "multiple":
             return
         task_id = str(getattr(loaded, "task_id", "") or "")
         if task_id and task_id not in baseline_by_task:
@@ -2446,7 +2476,7 @@ def _resolve_paired_baseline_trials(
     ]
     if len(matched) == len(candidate_task_ids) and matched:
         return matched, "paired_complete"
-    return list(baseline_by_task.values()), "paired_incomplete"
+    return matched, "paired_incomplete"
 
 
 def _resolve_two_speed_stage_baselines(
@@ -2482,6 +2512,9 @@ def _resolve_two_speed_stage_baselines(
             except (FileNotFoundError, OSError, ValueError):
                 continue
             if trial_is_infrastructure_failure(candidate):
+                continue
+            job_dir_name = Path(str(getattr(candidate, "harbor_job_dir", "") or "")).name
+            if job_dir_name.startswith("regression_"):
                 continue
             meta = getattr(candidate, "metadata", None) or {}
             if isinstance(meta, Mapping):
@@ -2529,6 +2562,8 @@ def _run_campaign_two_speed_validation(
     require_efficiency: bool = False,
     model_scope: str = "",
     allowed_baseline_trial_ids: set[str] | None = None,
+    dataset_path: str | Path | None = None,
+    task_resolver: Any = None,
     token_weights: Any = None,
     rate_card: Any = None,
     non_inferiority_gate: Any = None,
@@ -2537,6 +2572,42 @@ def _run_campaign_two_speed_validation(
     """Campaign-reachable two-speed candidate validation funnel with recorded receipt."""
     from hl.loop import TwoSpeedFunnelResult
     from hl.regression_split import partition_holdout_tasks
+
+    def _tag_two_speed_trial(trial: Any) -> Any:
+        meta = getattr(trial, "metadata", None)
+        if isinstance(meta, dict):
+            meta["two_speed_validation"] = True
+            meta["post_update"] = True
+            runs_dir = getattr(memory, "runs_dir", None)
+            trial_id = str(getattr(trial, "trial_id", "") or "")
+            if runs_dir is not None and trial_id:
+                res_file = Path(runs_dir) / trial_id / "result.json"
+                if res_file.exists():
+                    try:
+                        res_file.write_text(trial.model_dump_json(indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+        return trial
+
+    wrapped_agent_runner = agent_runner
+    if agent_runner is not None:
+        class _TaggingTwoSpeedRunner:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def run(self, instruction: str, task_context: dict[str, Any]) -> Any:
+                return _tag_two_speed_trial(self._inner.run(instruction, task_context))
+
+        wrapped_agent_runner = _TaggingTwoSpeedRunner(agent_runner)
+
+    def _wrap_slice_runner(fn: Any) -> Any:
+        if fn is None:
+            return None
+
+        def _wrapped(tasks_arg: list[str]) -> list[Any]:
+            return [_tag_two_speed_trial(t) for t in fn(tasks_arg)]
+
+        return _wrapped
 
     resolved_diag_tasks = (
         list(diagnostic_slice_tasks) if diagnostic_slice_tasks is not None else None
@@ -2601,9 +2672,9 @@ def _run_campaign_two_speed_validation(
             diagnostic_slice_size=diagnostic_slice_size,
             holdout_fraction=holdout_fraction,
             holdout_seed=holdout_seed,
-            diagnostic_runner=diagnostic_runner,
-            held_out_runner=held_out_runner,
-            agent_runner=agent_runner,
+            diagnostic_runner=_wrap_slice_runner(diagnostic_runner),
+            held_out_runner=_wrap_slice_runner(held_out_runner),
+            agent_runner=wrapped_agent_runner,
             diagnostic_baseline_trials=eff_diag_baselines,
             held_out_baseline_trials=eff_holdout_baselines,
             non_inferiority_gate=non_inferiority_gate,
@@ -2612,6 +2683,8 @@ def _run_campaign_two_speed_validation(
             require_efficiency_on_slice=require_efficiency,
             require_efficiency_on_holdout=require_efficiency,
             preflight_kwargs=preflight_kwargs,
+            dataset_path=dataset_path,
+            task_resolver=task_resolver,
         )
     record: dict[str, Any] = {
         "summary_id": str(getattr(summary, "summary_id", "") or ""),
@@ -9678,6 +9751,14 @@ def _rollback_codex_update_after_failed_validation(
         if summary is not None
         else ""
     )
+    if (
+        summary is not None
+        and not diff_path
+        and not packet_id
+        and hasattr(update_engine, "rollback_accepted")
+        and not _summary_has_accepted_codex_update(summary)
+    ):
+        return False
     if (diff_path or packet_id) and hasattr(update_engine, "rollback_accepted"):
         rolled_back = bool(
             update_engine.rollback_accepted(
@@ -10228,20 +10309,22 @@ def _record_codex_update_run_event(
     campaign_state["failure_class_attempts"] = attempts
     if accepted and isinstance(campaign_state.get("last_accepted_codex_update"), dict):
         accepted_entry = campaign_state["last_accepted_codex_update"]
-        accepted_entry["failure_class"] = failure_class
-        accepted_entry["component_layer"] = component_layer
-        if mission_selection:
-            accepted_entry["mission_selection"] = mission_selection
-            selected_candidate = str(
-                mission_selection.get("selected_candidate_id") or ""
-            ).strip()
-            selected_category = str(
-                mission_selection.get("selected_failure_category") or ""
-            ).strip()
-            if selected_candidate:
-                accepted_entry["mission_candidate_id"] = selected_candidate
-            if selected_category:
-                accepted_entry["mission_failure_category"] = selected_category
+        accepted_packet_id = str(accepted_entry.get("packet_id") or "").strip()
+        if (not accepted_packet_id) or (packet_id and accepted_packet_id == packet_id):
+            accepted_entry["failure_class"] = failure_class
+            accepted_entry["component_layer"] = component_layer
+            if mission_selection:
+                accepted_entry["mission_selection"] = mission_selection
+                selected_candidate = str(
+                    mission_selection.get("selected_candidate_id") or ""
+                ).strip()
+                selected_category = str(
+                    mission_selection.get("selected_failure_category") or ""
+                ).strip()
+                if selected_candidate:
+                    accepted_entry["mission_candidate_id"] = selected_candidate
+                if selected_category:
+                    accepted_entry["mission_failure_category"] = selected_category
     campaign_state["updated_at"] = datetime.now().isoformat()
 
 
@@ -10378,6 +10461,13 @@ def _codex_packet_id_from_run(run: Any) -> str:
         parent = Path(value).parent.name if value else ""
         if parent.startswith("codex_packet_"):
             return parent
+    direct_packet_id = str(
+        getattr(run, "packet_id", "")
+        or getattr(getattr(run, "packet", None), "packet_id", "")
+        or ""
+    ).strip()
+    if direct_packet_id:
+        return direct_packet_id
     return ""
 
 

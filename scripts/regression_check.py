@@ -451,6 +451,9 @@ def main() -> int:
         run_stamp=run_stamp,
         task_concurrency=args.task_concurrency,
     ):
+        if isinstance(getattr(result, "metadata", None), dict):
+            result.metadata["regression_check"] = True
+            result.metadata["regression_lane"] = args.lane
         memory.record_trial(result)
         if hasattr(memory, "record_regression_run"):
             memory.record_regression_run(

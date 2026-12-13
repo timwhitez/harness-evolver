@@ -25,7 +25,11 @@ from hl.evaluation_applicability import (
     merge_condition_observations,
 )
 from hl.model_scope import safe_model_scope_name
-from hl.task_identity import DatasetTaskResolver, resolve_arms_scheduled_tasks
+from hl.task_identity import (
+    DatasetTaskResolver,
+    resolve_arms_scheduled_tasks,
+    resolve_trial_task_identity,
+)
 from hl.types import (
     CandidatePromotionDecision,
     NonInferiorityGateConfig,
@@ -878,6 +882,8 @@ def _trial_has_model_identity_conflict(trial: Any) -> bool:
 def _check_promotion_comparability(
     baseline_trials: Sequence[Any],
     candidate_trials: Sequence[Any],
+    *,
+    task_resolver: DatasetTaskResolver | None = None,
 ) -> list[str]:
     """Verify baseline vs candidate arms have no conflicting comparability dimensions.
 
@@ -957,31 +963,33 @@ def _check_promotion_comparability(
         if len(vals) > 1:
             reasons.append(f"candidate_conflicting_worker_config:{key}")
     if "incomparable_worker_config" not in reasons:
-        if bool(b_hints.get("model")) != bool(c_hints.get("model")):
-            reasons.append("incomparable_worker_config:one_sided_missing_model")
-        for key in sorted(set(b_hints) & set(c_hints)):
-            if b_hints[key] != c_hints[key]:
+        for key in sorted(set(b_hints) | set(c_hints)):
+            if b_hints.get(key) != c_hints.get(key):
                 reasons.append(f"incomparable_worker_config:{key}")
                 break
 
-    # Verify per-task paired comparability so models/conditions swapped across
-    # tasks cannot look identical at the set level.
+    # Verify per-task paired comparability (including one-sided missing
+    # dimensions and worker parameter diffs) using canonical task IDs so
+    # models or evaluation conditions swapped across tasks cannot pass.
+    def _canonical_tid(trial: Any) -> str:
+        if task_resolver is not None:
+            resolved = resolve_trial_task_identity(trial, task_resolver)
+            if resolved.status == "resolved" and resolved.canonical_id:
+                return resolved.canonical_id
+        return (
+            str(trial.get("task_id") or "")
+            if isinstance(trial, Mapping)
+            else str(getattr(trial, "task_id", "") or "")
+        ).strip()
+
     base_by_task: dict[str, list[dict[str, Any]]] = {}
     cand_by_task: dict[str, list[dict[str, Any]]] = {}
     for trial, obs in zip(baseline_trials, base_obs):
-        tid = (
-            str(trial.get("task_id") or "")
-            if isinstance(trial, Mapping)
-            else str(getattr(trial, "task_id", "") or "")
-        ).strip()
+        tid = _canonical_tid(trial)
         if tid:
             base_by_task.setdefault(tid, []).append(obs)
     for trial, obs in zip(candidate_trials, cand_obs):
-        tid = (
-            str(trial.get("task_id") or "")
-            if isinstance(trial, Mapping)
-            else str(getattr(trial, "task_id", "") or "")
-        ).strip()
+        tid = _canonical_tid(trial)
         if tid:
             cand_by_task.setdefault(tid, []).append(obs)
     for tid in sorted(set(base_by_task) & set(cand_by_task)):
@@ -990,12 +998,15 @@ def _check_promotion_comparability(
         pair_cmp = compare_evaluation_applicability(tb_merged, tc_merged)
         for dim in pair_cmp.get("mismatched_dimensions") or []:
             reasons.append(f"incomparable_{dim}")
+        tb_conds = tb_merged.get("conditions") or {}
+        tc_conds = tc_merged.get("conditions") or {}
+        for dim in ("worker_config", "task_split", "evaluator", "tool_env_interface"):
+            if bool(tb_conds.get(dim)) != bool(tc_conds.get(dim)):
+                reasons.append(f"incomparable_{dim}:one_sided_missing")
         tb_hints = _arm_worker_hints(tb_merged, base_by_task[tid])
         tc_hints = _arm_worker_hints(tc_merged, cand_by_task[tid])
-        if bool(tb_hints.get("model")) != bool(tc_hints.get("model")):
-            reasons.append("incomparable_worker_config:one_sided_missing_model")
-        for key in sorted(set(tb_hints) & set(tc_hints)):
-            if tb_hints[key] != tc_hints[key]:
+        for key in sorted(set(tb_hints) | set(tc_hints)):
+            if tb_hints.get(key) != tc_hints.get(key):
                 reasons.append(f"incomparable_worker_config:{key}")
                 break
 
@@ -1080,7 +1091,14 @@ def evaluate_candidate_promotion(
             reasons=pair_reasons or ["no_scheduled_paired_tasks"],
         )
 
-    comparability_reasons = _check_promotion_comparability(base_sched, cand_sched)
+    effective_resolver = task_resolver or (
+        DatasetTaskResolver.from_dataset_path(dataset_path) if dataset_path else None
+    )
+    comparability_reasons = _check_promotion_comparability(
+        base_sched,
+        cand_sched,
+        task_resolver=effective_resolver,
+    )
     if comparability_reasons:
         return CandidatePromotionDecision(
             promoted=False,

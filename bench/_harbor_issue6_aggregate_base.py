@@ -433,7 +433,18 @@ class HarborRunner(_base.HarborRunner):
             {attempt.task_difficulty.value for attempt in attempts}
         )
         safe_task_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id).strip("_") or "task"
-        if len(unique_models) == 1 and not mixed_present_and_missing_model:
+        if model_identity_conflict:
+            aggregate_model = "multiple" if len(distinct_observed_identities) > 1 else (
+                unique_models[0] if len(unique_models) == 1 else "multiple"
+            )
+        elif len(distinct_observed_identities) == 1 and not mixed_present_and_missing_model:
+            p, m = distinct_observed_identities[0]
+            aggregate_model = (
+                unique_models[0]
+                if len(unique_models) == 1
+                else (f"{p}/{m}" if p else m)
+            )
+        elif len(unique_models) == 1 and not mixed_present_and_missing_model:
             aggregate_model = unique_models[0]
         elif unique_models:
             aggregate_model = "multiple"

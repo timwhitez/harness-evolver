@@ -985,6 +985,7 @@ class HarborRunner:
             status = TrialStatus.ERROR
         elif incomplete_reasons:
             verified = False
+            base_status = self._status_from_harbor(score, verified, exception, returncode)
             status = (
                 TrialStatus.RUNNING
                 if any(
@@ -992,7 +993,7 @@ class HarborRunner:
                     for r in incomplete_reasons
                 )
                 else TrialStatus.ERROR
-                if dup_conflicts
+                if (dup_conflicts or base_status == TrialStatus.ERROR)
                 else TrialStatus.UNVERIFIED
             )
         else:
@@ -2347,16 +2348,6 @@ class HarborRunner:
             if head_l not in {"responses", "chat"}:
                 p = head_l
                 m = tail.strip()
-        elif p == "openrouter" and "/" in m:
-            head, tail = m.split("/", 1)
-            if head.strip().lower() == "openrouter":
-                m = tail.strip()
-            if "/" in m:
-                up_head, up_tail = m.split("/", 1)
-                up_head_l = up_head.strip().lower()
-                if up_head_l not in {"responses", "chat"}:
-                    p = up_head_l
-                    m = up_tail.strip()
         elif p and "/" in m:
             head, tail = m.split("/", 1)
             head_l = head.strip().lower()
@@ -2371,6 +2362,8 @@ class HarborRunner:
             if m_lower.startswith(api_prefix):
                 m = m[len(api_prefix) :].strip()
                 break
+        if p == "azure_openai":
+            p = "azure"
         return p, m
 
     @staticmethod
@@ -2422,6 +2415,18 @@ class HarborRunner:
         cfg_model = str(agent_config.get("model") or "").strip()
         eff_cfg_provider, norm_cfg = cls._canonical_model_pair(cfg_provider, cfg_model)
         eff_obs_provider, norm_obs = cls._canonical_model_pair(obs_provider, obs_model)
+        # Directional OpenRouter Harbor-split allowance: when config specifies
+        # provider="openrouter" and model="<upstream>/<model>" (without "openrouter/"),
+        # Harbor's BaseAgent._init_model_info() splits on "/" into
+        # provider="<upstream>", name="<model>". Never allow the reverse
+        # (configured direct provider accepting recorded "openrouter").
+        if (
+            eff_cfg_provider == "openrouter"
+            and eff_obs_provider
+            and eff_obs_provider != "openrouter"
+            and norm_cfg == f"{eff_obs_provider}/{norm_obs}"
+        ):
+            return ""
         if cfg_model and obs_model and norm_cfg != norm_obs:
             return (
                 f"Configured model {cfg_model!r} conflicts with recorded Harbor "

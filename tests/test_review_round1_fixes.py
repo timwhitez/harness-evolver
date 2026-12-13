@@ -386,6 +386,7 @@ def test_r1_188_two_speed_validation_resolves_baselines_and_short_circuits_witho
             _trial(
                 tid,
                 trial_id=f"{tid}__base",
+                model_used="gpt-5.4",
                 token_usage={"input": 1000, "cache": 0, "output": 200},
                 metadata={"model_config": scope_cfg, "token_usage_observation": usage_obs},
             )
@@ -396,6 +397,7 @@ def test_r1_188_two_speed_validation_resolves_baselines_and_short_circuits_witho
             return _trial(
                 ctx["task_id"],
                 trial_id=f"{ctx['task_id']}__cand",
+                model_used="gpt-5.4",
                 token_usage={"input": 400, "cache": 0, "output": 100},
                 metadata={"model_config": scope_cfg, "token_usage_observation": usage_obs},
             )

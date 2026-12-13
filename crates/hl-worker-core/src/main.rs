@@ -2299,22 +2299,31 @@ fn is_lesson_field_boundary(lowered: &str) -> bool {
         || lowered.starts_with("time_round_token_limit_driven=")
 }
 
+fn contains_markdown_verifier_header(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 3 < len {
+        if bytes[i] == b'#' && bytes[i + 1] == b'#' && bytes[i + 2].is_ascii_whitespace() {
+            let boundary_ok =
+                i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b']';
+            if boundary_ok {
+                let mut j = i + 2;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn contains_hidden_verifier_marker(lowered: &str) -> bool {
-    let unprefixed = if lowered.starts_with('[') {
-        lowered
-            .find(']')
-            .map(|idx| lowered[idx + 1..].trim_start())
-            .unwrap_or(lowered)
-    } else {
-        lowered
-    };
-    if unprefixed.starts_with("## ")
-        && (unprefixed.contains(".txt")
-            || unprefixed.contains(".log")
-            || unprefixed.contains(".out")
-            || unprefixed.contains(".err")
-            || unprefixed.contains(".json"))
-    {
+    if contains_markdown_verifier_header(lowered) {
         return true;
     }
     lowered.contains("/tests/")
@@ -2340,9 +2349,20 @@ fn contains_hidden_verifier_marker(lowered: &str) -> bool {
 }
 
 fn sanitize_previous_error_entry(raw: &str) -> String {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return String::new();
+    }
+    let lowered_raw = trimmed_raw.to_lowercase();
+    let is_structured_lesson = lowered_raw.starts_with("historical analysis lesson from ");
+    // Drop non-lesson raw entries whole if they carry hidden verifier markers
+    // or log headers so embedded semicolons never leak tail payloads.
+    if !is_structured_lesson && contains_hidden_verifier_marker(&lowered_raw) {
+        return String::new();
+    }
     let mut kept_clauses = Vec::new();
     let mut skipping_verifier_failure = false;
-    for clause in raw.split(';') {
+    for clause in trimmed_raw.split(';') {
         let trimmed = clause.trim();
         if trimmed.is_empty() {
             continue;
@@ -2840,6 +2860,13 @@ fn prior_pass_metadata_signal(data: &Value) -> String {
 
 fn prior_pass_model_signal(data: &Value) -> String {
     let metadata = data.get("metadata").unwrap_or(&Value::Null);
+    if metadata
+        .get("model_identity_conflict")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return String::new();
+    }
     let model_config = metadata.get("model_config").unwrap_or(&Value::Null);
     let mut parts = Vec::new();
     for (label, value) in [
@@ -47632,5 +47659,64 @@ E   AssertionError: Primer must contain inserted DNA.
                 .and_then(Value::as_bool),
             Some(false)
         );
+    }
+
+    #[test]
+    fn sanitize_previous_error_drops_embedded_verifier_headers_and_semicolon_chunks() {
+        assert_eq!(
+            sanitize_previous_error_entry(
+                "Attempt 1 failed: ## check.log expected=42; leaked tail"
+            ),
+            ""
+        );
+        assert_eq!(
+            sanitize_previous_error_entry("## stdout\nsecret expected token"),
+            ""
+        );
+        assert_eq!(
+            sanitize_previous_error_entry(
+                "failed earlier; ## output.xml expected=ok; trailing note"
+            ),
+            ""
+        );
+        assert_eq!(
+            sanitize_previous_error_entry(
+                "generic traceback prefix; failed in /tests/test_outputs.py"
+            ),
+            ""
+        );
+        assert_eq!(
+            sanitize_previous_error_entry(
+                "Historical analysis lesson from trial_1: root_cause=missing header; verifier_failure=## stdout secret; reusable_mechanism=emit header"
+            ),
+            "Historical analysis lesson from trial_1: root_cause=missing header; reusable_mechanism=emit header"
+        );
+    }
+
+    #[test]
+    fn prior_pass_model_signal_ignored_on_model_identity_conflict() {
+        let conflicted = json!({
+            "model_used": "gpt-5.5",
+            "metadata": {
+                "model_identity_conflict": true,
+                "model_config": {
+                    "provider": "openai",
+                    "model": "gpt-5.4"
+                }
+            }
+        });
+        assert_eq!(prior_pass_model_signal(&conflicted), "");
+
+        let clean = json!({
+            "model_used": "gpt-5.4",
+            "metadata": {
+                "model_identity_conflict": false,
+                "model_config": {
+                    "provider": "openai",
+                    "model": "gpt-5.4"
+                }
+            }
+        });
+        assert!(prior_pass_model_signal(&clean).contains("model=gpt-5.4"));
     }
 }

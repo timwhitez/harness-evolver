@@ -531,7 +531,10 @@ class CodexUpdateEngine(UpdateEngine):
             return None
         path = Path(raw)
         if not path.is_absolute():
-            path = (self.repo_root / path).resolve()
+            if path.exists():
+                path = path.resolve()
+            else:
+                path = (self.repo_root / path).resolve()
         else:
             path = path.resolve()
         return path
