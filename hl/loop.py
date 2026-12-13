@@ -111,6 +111,53 @@ class HLLoop:
     def __post_init__(self):
         self.system.set_memory(self.memory)
 
+    @staticmethod
+    def _filter_non_verifier_trial_errors(trial: TrialResult) -> list[str]:
+        """Return trial.error_log entries excluding raw Harbor verifier outputs/logs."""
+        verifier_blobs: set[str] = set()
+        raw_vo = str(getattr(trial, "verifier_output", "") or "").strip()
+        if raw_vo:
+            verifier_blobs.add(raw_vo[:4000])
+        meta = getattr(trial, "metadata", None) or {}
+        if isinstance(meta, Mapping):
+            raw_vl = str(meta.get("verifier_logs") or "").strip()
+            if raw_vl:
+                verifier_blobs.add(raw_vl[:4000])
+            for att in meta.get("attempt_results") or []:
+                if not isinstance(att, Mapping):
+                    continue
+                att_vo = str(att.get("verifier_output") or "").strip()
+                if att_vo:
+                    verifier_blobs.add(att_vo[:4000])
+                att_meta = att.get("metadata")
+                if isinstance(att_meta, Mapping):
+                    att_vl = str(att_meta.get("verifier_logs") or "").strip()
+                    if att_vl:
+                        verifier_blobs.add(att_vl[:4000])
+
+        kept: list[str] = []
+        for err in getattr(trial, "error_log", []) or []:
+            err_text = str(err or "").strip()
+            if not err_text:
+                continue
+            unprefixed = re.sub(r"^\[[^\]]+\]\s*", "", err_text).strip()
+            if err_text in verifier_blobs or unprefixed in verifier_blobs:
+                continue
+            # Drop Harbor verifier log file sections (e.g. "## test-stdout.txt", "## check.log")
+            # and serialized reward JSON objects even if truncated or attempt-prefixed.
+            if re.match(r"^##\s+\S+", unprefixed):
+                continue
+            if re.match(r"^\{\s*\"reward\"\s*:", unprefixed):
+                continue
+            if any(
+                blob and (unprefixed in blob or blob in unprefixed)
+                for blob in verifier_blobs
+                if len(blob) >= 12
+            ):
+                continue
+            kept.append(err_text)
+        return kept
+
     def _allocate_summary_id(self) -> str:
         resumed = self.resumed_summary_ids.pop(self.iteration, None)
         if resumed:
@@ -191,25 +238,16 @@ class HLLoop:
                 )
 
             # Inject previous errors into context (HL feedback), stripping raw
-            # hidden Harbor verifier outputs/logs so verifier test assertions
-            # never leak into the Worker prompt.
+            # hidden Harbor verifier outputs/logs (both single-attempt and
+            # multi-attempt aggregated forms) so verifier test assertions never
+            # leak into the Worker prompt.
             previous_trials = self.memory.list_trials(task_id)
             if previous_trials:
                 last_trial = self.memory.get_trial(previous_trials[-1])
                 if last_trial.status != TrialStatus.PASSED:
-                    verifier_output_blob = str(getattr(last_trial, "verifier_output", "") or "").strip()
-                    verifier_logs_blob = str(
-                        (getattr(last_trial, "metadata", {}) or {}).get("verifier_logs") or ""
-                    ).strip()
-                    for err in last_trial.error_log:
-                        err_text = str(err or "").strip()
-                        if not err_text:
-                            continue
-                        if verifier_output_blob and err_text == verifier_output_blob[:4000]:
-                            continue
-                        if verifier_logs_blob and err_text == verifier_logs_blob[:4000]:
-                            continue
-                        previous_errors.append(err_text)
+                    previous_errors.extend(
+                        self._filter_non_verifier_trial_errors(last_trial)
+                    )
             if previous_errors:
                 context["previous_errors"] = previous_errors
             run_specs.append((index, task_id, instruction, context))
@@ -1476,13 +1514,6 @@ def _validate_stage_receipt_tasks(
             )
             continue
         cid = resolved.canonical_id
-        if (
-            cid not in expected_set
-            and resolved.bare_name
-            and resolved.bare_name in expected_set
-            and not resolved.in_dataset
-        ):
-            cid = resolved.bare_name
         if cid in observed:
             duplicates.append(cid)
         observed.add(cid)
@@ -1576,6 +1607,23 @@ def run_two_speed_validation_funnel(
     )
 
     overlap = sorted(set(diag_canonical) & set(holdout_canonical))
+    # Also reject cross-stage overlap between a dataset-qualified task ID
+    # (e.g., "ds1/a") and a bare unqualified ID ("a") when no dataset disambiguates.
+    diag_bare = {
+        resolver.resolve(t).bare_name or t for t in diag_list if t
+    }
+    holdout_bare = {
+        resolver.resolve(t).bare_name or t for t in holdout_list if t
+    }
+    bare_overlap = sorted(
+        name
+        for name in (diag_bare & holdout_bare)
+        if name in set(diag_list) or name in set(holdout_list)
+    )
+    for item in bare_overlap:
+        if item not in overlap:
+            overlap.append(item)
+    overlap = sorted(set(overlap))
     holdout_contaminated = (
         sorted(
             t for t in set(diag_list)

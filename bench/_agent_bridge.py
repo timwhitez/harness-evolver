@@ -269,10 +269,15 @@ class HLAgent:
         if switching_tasks:
             self.todo_store = TodoStore()
 
-        # If the caller registered custom todo_read/todo_write tools bound to a
-        # custom TodoStore without replacing agent.todo_store, adopt that store
-        # on the initial run instead of overwriting the tools with an empty store.
-        if not switching_tasks and not caller_prepopulated:
+        # If the caller pre-populated self.todo_store directly (e.g. passing
+        # todo_store=prepopulated with a custom tool_registry, or mutating
+        # agent.todo_store before run 1), keep self.todo_store and sync tools.
+        # Otherwise, if the caller registered custom todo_read/todo_write tools
+        # bound to a custom TodoStore, adopt that store instead of overwriting.
+        initial_direct_prepopulated = (
+            self._last_task_id is None and bool(self.todo_store.items)
+        )
+        if not switching_tasks and not caller_prepopulated and not initial_direct_prepopulated:
             for tool_name in ("todo_read", "todo_write"):
                 tool = self.tool_registry.get(tool_name)
                 tool_store = getattr(tool, "store", None) if tool is not None else None
@@ -287,6 +292,7 @@ class HLAgent:
             if (
                 switching_tasks
                 or caller_prepopulated
+                or initial_direct_prepopulated
                 or getattr(tool, "store", None) is previous_store
             ):
                 tool.store = self.todo_store

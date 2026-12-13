@@ -859,6 +859,22 @@ def _select_cost_and_efficiency(
     return None, None, None, None, None, last_reason
 
 
+def _trial_has_model_identity_conflict(trial: Any) -> bool:
+    meta = (
+        trial.get("metadata")
+        if isinstance(trial, Mapping)
+        else getattr(trial, "metadata", None)
+    )
+    if isinstance(meta, Mapping) and bool(meta.get("model_identity_conflict")):
+        return True
+    model_used = (
+        str(trial.get("model_used") or "")
+        if isinstance(trial, Mapping)
+        else str(getattr(trial, "model_used", "") or "")
+    ).strip().lower()
+    return model_used == "multiple"
+
+
 def _check_promotion_comparability(
     baseline_trials: Sequence[Any],
     candidate_trials: Sequence[Any],
@@ -866,15 +882,20 @@ def _check_promotion_comparability(
     """Verify baseline vs candidate arms have no conflicting comparability dimensions.
 
     Reuses ``evaluation_applicability`` across ``worker_config``, ``task_split``,
-    ``evaluator``, and ``tool_env_interface`` so model swaps or changed evaluation
-    conditions are never credited as harness efficiency gains.
+    ``evaluator``, and ``tool_env_interface`` so model swaps, model conflicts,
+    or changed evaluation conditions are never credited as harness efficiency gains.
     """
+    reasons: list[str] = []
+    if any(_trial_has_model_identity_conflict(t) for t in baseline_trials):
+        reasons.append("baseline_model_identity_conflict")
+    if any(_trial_has_model_identity_conflict(t) for t in candidate_trials):
+        reasons.append("candidate_model_identity_conflict")
+
     base_obs = [extract_trial_observation(t) for t in baseline_trials]
     cand_obs = [extract_trial_observation(t) for t in candidate_trials]
     base_merged = merge_condition_observations(base_obs)
     cand_merged = merge_condition_observations(cand_obs)
 
-    reasons: list[str] = []
     for reason in base_merged.get("reasons") or []:
         if str(reason).startswith("conflicting_"):
             reasons.append(f"baseline_{reason}")
@@ -886,12 +907,23 @@ def _check_promotion_comparability(
     for dim in comparison.get("mismatched_dimensions") or []:
         reasons.append(f"incomparable_{dim}")
 
+    # Reject one-sided missing critical evaluation dimensions (e.g., baseline
+    # specifies model/split/evaluator/env while candidate omits it, or vice versa).
+    base_conds = base_merged.get("conditions") or {}
+    cand_conds = cand_merged.get("conditions") or {}
+    for dim in ("worker_config", "task_split", "evaluator", "tool_env_interface"):
+        b_known = bool(base_conds.get(dim))
+        c_known = bool(cand_conds.get(dim))
+        if b_known != c_known and f"incomparable_{dim}" not in reasons:
+            reasons.append(f"incomparable_{dim}:one_sided_missing")
+
     # Also catch explicit model/provider conflicts when one or both sides only
     # recorded a partial worker identity (e.g., model_used without provider),
     # mixed models within a single arm, or swapped models across matched task pairs.
     def _single_obs_worker_hints(obs: Mapping[str, Any]) -> dict[str, str]:
         hints: dict[str, str] = {}
-        wc = (obs.get("conditions") or {}).get("worker_config")
+        values = obs.get("values") if isinstance(obs.get("values"), Mapping) else obs.get("conditions")
+        wc = (values or {}).get("worker_config") if isinstance(values, Mapping) else None
         if isinstance(wc, Mapping) and isinstance(wc.get("config"), Mapping):
             for k, v in wc["config"].items():
                 if v:
@@ -925,6 +957,8 @@ def _check_promotion_comparability(
         if len(vals) > 1:
             reasons.append(f"candidate_conflicting_worker_config:{key}")
     if "incomparable_worker_config" not in reasons:
+        if bool(b_hints.get("model")) != bool(c_hints.get("model")):
+            reasons.append("incomparable_worker_config:one_sided_missing_model")
         for key in sorted(set(b_hints) & set(c_hints)):
             if b_hints[key] != c_hints[key]:
                 reasons.append(f"incomparable_worker_config:{key}")
@@ -958,6 +992,8 @@ def _check_promotion_comparability(
             reasons.append(f"incomparable_{dim}")
         tb_hints = _arm_worker_hints(tb_merged, base_by_task[tid])
         tc_hints = _arm_worker_hints(tc_merged, cand_by_task[tid])
+        if bool(tb_hints.get("model")) != bool(tc_hints.get("model")):
+            reasons.append("incomparable_worker_config:one_sided_missing_model")
         for key in sorted(set(tb_hints) & set(tc_hints)):
             if tb_hints[key] != tc_hints[key]:
                 reasons.append(f"incomparable_worker_config:{key}")

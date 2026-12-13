@@ -245,7 +245,8 @@ class HarborRunner(_base.HarborRunner):
         aggregate_verified = verified_count == attempt_count
 
         observed_identities = [
-            self._observed_model_identity(raw) for raw in raw_attempts
+            self._canonical_model_pair(*self._observed_model_identity(raw))
+            for raw in raw_attempts
         ]
         distinct_observed_identities = sorted(
             {ident for ident in observed_identities if ident != ("", "")}

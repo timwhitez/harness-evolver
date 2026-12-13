@@ -1364,7 +1364,11 @@ class HarborRunner:
             "memory_path",
         ]
         kwargs = {key: agent_config.get(key) for key in keys if key in agent_config}
-        agent_name = str(agent_config.get("agent") or "hl-worker")
+        agent_name = str(
+            agent_config.get("agent")
+            or agent_config.get("agent_type")
+            or "hl-worker"
+        )
         if agent_name == "hl-worker":
             raw_api = agent_config.get("api")
             if raw_api is not None and str(raw_api).strip():
@@ -2331,12 +2335,28 @@ class HarborRunner:
     def _canonical_model_pair(cls, provider: str, model: str) -> tuple[str, str]:
         p = str(provider or "").strip().lower()
         m = str(model or "").strip()
+        # Harbor's BaseAgent._init_model_info() always splits model_name once on "/",
+        # turning API-prefixed strings like "responses/gpt-5.4", "chat/gpt-5.5", or
+        # "chat/completions/gpt-5.5" into provider="responses"/"chat".
+        if p in {"responses", "chat"}:
+            m = f"{p}/{m}" if m else p
+            p = ""
         if p in {"", "openai_compatible"} and "/" in m:
             head, tail = m.split("/", 1)
             head_l = head.strip().lower()
             if head_l not in {"responses", "chat"}:
                 p = head_l
                 m = tail.strip()
+        elif p == "openrouter" and "/" in m:
+            head, tail = m.split("/", 1)
+            if head.strip().lower() == "openrouter":
+                m = tail.strip()
+            if "/" in m:
+                up_head, up_tail = m.split("/", 1)
+                up_head_l = up_head.strip().lower()
+                if up_head_l not in {"responses", "chat"}:
+                    p = up_head_l
+                    m = up_tail.strip()
         elif p and "/" in m:
             head, tail = m.split("/", 1)
             head_l = head.strip().lower()

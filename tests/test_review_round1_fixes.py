@@ -537,9 +537,7 @@ def test_r1_185_two_speed_rejects_contradictory_harbor_task_id():
         diagnostic_slice_tasks=["a"],
         held_out_tasks=["b"],
         holdout_fraction=0,
-        diagnostic_runner=lambda _: [
-            _trial("a", metadata={"harbor_task_id": {"path": "/tasks/ds/a"}})
-        ],
+        diagnostic_runner=lambda _: [_trial("a")],
         held_out_runner=lambda _: [
             _trial("b", metadata={"harbor_task_id": {"path": "/tasks/ds/a"}})
         ],

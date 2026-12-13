@@ -1151,10 +1151,15 @@ def main() -> int:
         if analysis_paths:
             campaign_state.setdefault("analysis_reports", []).append(analysis_paths)
         summaries.append(summary)
+        rollback_conflict = bool(
+            frontier_regression.get("rollback_conflict")
+            or (change_evaluation and change_evaluation.get("rollback_conflict"))
+        )
         _record_campaign_summary(
             campaign_state,
             summary,
             codex_update_diff_path=codex_update_diff_path,
+            update_last_accepted=not rollback_conflict,
         )
         if update_run_after is not None and update_run_after is not update_run_before:
             _record_codex_update_run_event(
@@ -1177,7 +1182,15 @@ def main() -> int:
                 )
         _advance_task_rotation(campaign_state, task_rotation)
         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+        if rollback_conflict:
+            return 1
 
+        # Snapshot pre-update trial IDs BEFORE post-update regression runs so
+        # two-speed candidate validation never pairs against post-update
+        # regression trials written to FileSystemMemory by regression_check.py.
+        pre_post_regression_trial_ids: set[str] | None = (
+            set(memory.list_trials()) if hasattr(memory, "list_trials") else None
+        )
         post_regression_passed = False
         iteration_mutated_worktree = bool(
             summary.patches_applied
@@ -1323,6 +1336,7 @@ def main() -> int:
                     all_task_ids=campaign_tasks,
                     agent_runner=runner,
                     model_scope=agent_model_scope,
+                    allowed_baseline_trial_ids=pre_post_regression_trial_ids,
                     diagnostic_slice_size=getattr(
                         args,
                         "two_speed_diagnostic_slice_size",
@@ -1362,7 +1376,6 @@ def main() -> int:
             if holdout_result is not None:
                 post_results.append(holdout_result)
                 post_receipts.append(holdout_receipt_path)
-            _mark_pending_regression_snapshots_stable(memory, summary)
             post_regression_passed = _regression_verified_full_evidence(
                 post_results,
                 receipt_paths=post_receipts,
@@ -1370,6 +1383,7 @@ def main() -> int:
                 memory=memory,
                 model_scope=agent_model_scope,
             )
+            _mark_pending_regression_snapshots_stable(memory, summary)
         elif (
             not iteration_mutated_worktree
             and pre_full_regression_proof is not None
@@ -2151,6 +2165,7 @@ def _record_campaign_summary(
     summary: Any,
     *,
     codex_update_diff_path: str = "",
+    update_last_accepted: bool = True,
 ) -> None:
     summaries = campaign_state.setdefault("summaries", [])
     new_trial_ids = list(summary.trial_ids)
@@ -2164,11 +2179,12 @@ def _record_campaign_summary(
                     codex_update_diff_path
                 )
             entry["recorded_at"] = datetime.now().isoformat()
-            _record_last_accepted_codex_update(
-                campaign_state,
-                summary,
-                diff_path=codex_update_diff_path,
-            )
+            if update_last_accepted:
+                _record_last_accepted_codex_update(
+                    campaign_state,
+                    summary,
+                    diff_path=codex_update_diff_path,
+                )
             campaign_state["updated_at"] = datetime.now().isoformat()
             return
     summaries.append(
@@ -2185,11 +2201,12 @@ def _record_campaign_summary(
             "recorded_at": datetime.now().isoformat(),
         }
     )
-    _record_last_accepted_codex_update(
-        campaign_state,
-        summary,
-        diff_path=codex_update_diff_path,
-    )
+    if update_last_accepted:
+        _record_last_accepted_codex_update(
+            campaign_state,
+            summary,
+            diff_path=codex_update_diff_path,
+        )
     campaign_state["updated_at"] = datetime.now().isoformat()
 
 
@@ -2258,6 +2275,17 @@ def _record_last_accepted_codex_update(
     if not _summary_has_accepted_codex_update(summary):
         return
     existing = campaign_state.get("last_accepted_codex_update")
+    if isinstance(existing, dict):
+        existing_packet_id = str(existing.get("packet_id") or "").strip()
+        if existing_packet_id and any(
+            isinstance(c, dict)
+            and str(c.get("target_packet_id") or "") == existing_packet_id
+            and not c.get("resolved")
+            for c in campaign_state.get("rollback_conflicts") or []
+        ):
+            # Preserve the unresolved regressed packet as the active rollback
+            # target instead of overwriting it with a newer dependent patch.
+            return
     if not diff_path and isinstance(existing, dict):
         diff_path = str(existing.get("diff_path") or "")
     packet_id = _codex_packet_id_from_diff_path(diff_path)
@@ -2426,6 +2454,7 @@ def _resolve_two_speed_stage_baselines(
     task_ids: Sequence[str],
     *,
     model_scope: str = "",
+    allowed_trial_ids: set[str] | None = None,
 ) -> list[Any] | None:
     """Resolve the newest same-scope pre-update baseline trial for each stage task."""
     if not task_ids or not hasattr(memory, "list_trials") or not hasattr(memory, "get_trial"):
@@ -2441,15 +2470,33 @@ def _resolve_two_speed_stage_baselines(
             trial_ids = []
         chosen = None
         for tid in reversed(trial_ids):
+            tid_str = str(tid or "")
+            # Never pair against post-update regression_check.py trials or trials
+            # recorded after the pre-update cutoff snapshot.
+            if tid_str.startswith("regression_"):
+                continue
+            if allowed_trial_ids is not None and tid_str not in allowed_trial_ids:
+                continue
             try:
-                candidate = memory.get_trial(tid)
+                candidate = memory.get_trial(tid_str)
             except (FileNotFoundError, OSError, ValueError):
                 continue
             if trial_is_infrastructure_failure(candidate):
                 continue
+            meta = getattr(candidate, "metadata", None) or {}
+            if isinstance(meta, Mapping):
+                if (
+                    meta.get("model_identity_conflict")
+                    or meta.get("regression_check")
+                    or meta.get("post_update")
+                    or meta.get("two_speed_validation")
+                ):
+                    continue
+            if str(getattr(candidate, "model_used", "") or "").strip().lower() == "multiple":
+                continue
             if model_scope:
                 cand_scope = model_scope_from_trial(candidate)
-                if cand_scope and not model_scope_matches(cand_scope, model_scope):
+                if not cand_scope or not model_scope_matches(cand_scope, model_scope):
                     continue
             chosen = candidate
             break
@@ -2481,6 +2528,7 @@ def _run_campaign_two_speed_validation(
     holdout_seed: int = 0,
     require_efficiency: bool = False,
     model_scope: str = "",
+    allowed_baseline_trial_ids: set[str] | None = None,
     token_weights: Any = None,
     rate_card: Any = None,
     non_inferiority_gate: Any = None,
@@ -2518,6 +2566,7 @@ def _run_campaign_two_speed_validation(
             memory,
             resolved_diag_tasks or [],
             model_scope=model_scope,
+            allowed_trial_ids=allowed_baseline_trial_ids,
         )
     )
     eff_holdout_baselines = (
@@ -2527,6 +2576,7 @@ def _run_campaign_two_speed_validation(
             memory,
             resolved_holdout_tasks or [],
             model_scope=model_scope,
+            allowed_trial_ids=allowed_baseline_trial_ids,
         )
     )
 
@@ -2719,6 +2769,21 @@ def _evaluate_pending_change_manifest(
             active = campaign_state.get("last_accepted_codex_update")
             if not isinstance(active, dict) or str(active.get("packet_id") or "") in {"", packet_id}:
                 _clear_last_accepted_codex_update(campaign_state)
+        elif rollback_summary is not None:
+            evaluation["rollback_conflict"] = True
+            campaign_state.setdefault("rollback_conflicts", []).append(
+                {
+                    "source": "change_evaluation",
+                    "target_packet_id": packet_id,
+                    "target_diff_path": str(
+                        getattr(rollback_summary, "codex_update_diff_path", "") or ""
+                    ),
+                    "summary_id": str(getattr(summary, "summary_id", "") or ""),
+                    "reason": reason,
+                    "resolved": False,
+                    "recorded_at": datetime.now().isoformat(),
+                }
+            )
 
     campaign_state["updated_at"] = datetime.now().isoformat()
     _write_campaign_state(memory_path, campaign_id, campaign_state)
@@ -2810,6 +2875,22 @@ def _frontier_regression_gate(
             active = campaign_state.get("last_accepted_codex_update")
             if not isinstance(active, dict) or str(active.get("packet_id") or "") in {"", packet_id}:
                 _clear_last_accepted_codex_update(campaign_state)
+        else:
+            event["rollback_conflict"] = True
+            campaign_state.setdefault("rollback_conflicts", []).append(
+                {
+                    "source": "frontier_regression",
+                    "target_packet_id": packet_id,
+                    "target_diff_path": str(
+                        getattr(rollback_summary, "codex_update_diff_path", "") or ""
+                    ),
+                    "summary_id": str(getattr(summary, "summary_id", "") or ""),
+                    "regressed_tasks": list(regressed_tasks),
+                    "reason": reason,
+                    "resolved": False,
+                    "recorded_at": datetime.now().isoformat(),
+                }
+            )
     _attach_next_eval_result_to_failure_attempts(
         campaign_state,
         packet_id=packet_id,
@@ -10530,10 +10611,15 @@ def _regression_verified_full_evidence(
 
     from hl.model_scope import model_scope_matches
 
+    non_null_receipt_paths = [p for p in receipt_paths if p is not None]
+    existing_receipt_paths = [p for p in non_null_receipt_paths if p.exists()]
+    if existing_receipt_paths and len(existing_receipt_paths) < len(non_null_receipt_paths):
+        # Partial receipts across multi-part regression (e.g. post + holdout):
+        # refuse to pass when one expected receipt file is missing.
+        return False
+
     parsed_receipts: list[dict[str, Any]] = []
-    for receipt_path in receipt_paths:
-        if receipt_path is None or not receipt_path.exists():
-            continue
+    for receipt_path in existing_receipt_paths:
         try:
             payload = json.loads(receipt_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeError):

@@ -591,8 +591,9 @@ class CodexUpdateEngine(UpdateEngine):
             return True
         if self._last_run.rollback_attempted:
             return False
+        target_path = Path(diff_key) if diff_key is not None else Path(self._last_run.diff_path)
         rolled_back = self.reviewer.rollback(
-            self._last_run.diff_path,
+            target_path,
             patch_direction="forward",
         )
         if rolled_back:
@@ -614,7 +615,8 @@ class CodexUpdateEngine(UpdateEngine):
             run.rolled_back = True
             self._accepted_run_stack.pop()
             return True
-        rolled_back = self.reviewer.rollback(run.diff_path, patch_direction="forward")
+        target_path = Path(diff_key) if diff_key is not None else Path(run.diff_path)
+        rolled_back = self.reviewer.rollback(target_path, patch_direction="forward")
         if rolled_back:
             run.rolled_back = True
             if diff_key is not None:
@@ -665,7 +667,10 @@ class CodexUpdateEngine(UpdateEngine):
                 run.rolled_back = True
                 self._accepted_run_stack.pop(matched_index)
                 return True
-            rolled_back = self.reviewer.rollback(run.diff_path, patch_direction="forward")
+            target_path = (
+                Path(run_diff_key) if run_diff_key is not None else Path(run.diff_path)
+            )
+            rolled_back = self.reviewer.rollback(target_path, patch_direction="forward")
             if rolled_back:
                 run.rolled_back = True
                 if run_diff_key is not None:

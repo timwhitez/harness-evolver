@@ -269,12 +269,16 @@ class HarborRunner(_base.HarborRunner):
             for item in self._load_trial_results_from_subdirs(job_path)
             if isinstance(item, dict)
         ]
-        matching = self._matching_trial_results(trial_results, task_id)
+        unique_all_trials, _, _ = self._deduplicate_trial_results(trial_results)
+        raw_matching = self._matching_trial_results(trial_results, task_id)
+        matching, dup_deduped, dup_conflicts = self._deduplicate_trial_results(
+            raw_matching
+        )
         if not matching:
             return None
 
         ordered_raw = sorted(matching, key=self._attempt_sort_key)
-        status_counts = self._job_status_counts({}, trial_results)
+        status_counts = self._job_status_counts({}, unique_all_trials)
         attempts = [
             self._normalize_subdir_attempt(
                 raw_attempt=raw_attempt,
@@ -286,14 +290,32 @@ class HarborRunner(_base.HarborRunner):
                 stderr=stderr,
                 wall_time=wall_time,
                 agent_config=agent_config,
-                total_result_count=len(trial_results),
+                total_result_count=len(unique_all_trials),
                 status_counts=status_counts,
             )
             for raw_attempt in ordered_raw
         ]
 
-        if len(attempts) == 1:
+        if len(attempts) == 1 and not dup_conflicts:
             result = attempts[0]
+            incomplete_reasons = self._incomplete_job_reasons(
+                None,
+                task_id=task_id,
+                unique_all_trials=unique_all_trials,
+                task_attempts=ordered_raw,
+                agent_config=agent_config,
+            )
+            if dup_deduped > 0:
+                result.metadata["duplicate_trial_results_deduplicated"] = dup_deduped
+                result.metadata["attempts_observed_for_task"] = len(ordered_raw)
+            if incomplete_reasons:
+                result.verified = False
+                result.status = _base.TrialStatus.UNVERIFIED
+                result.metadata["job_incomplete"] = True
+                result.metadata["job_incomplete_reasons"] = incomplete_reasons
+                msg = "Harbor job is incomplete: " + "; ".join(incomplete_reasons)
+                if msg not in result.error_log:
+                    result.error_log.append(msg)
         else:
             result = self._aggregate_attempts(
                 attempts=attempts,
@@ -301,13 +323,15 @@ class HarborRunner(_base.HarborRunner):
                 job_path=job_path,
                 task_id=task_id,
                 result_path=result_path,
-                total_result_count=len(trial_results),
+                total_result_count=len(unique_all_trials),
                 status_counts=status_counts,
                 returncode=returncode,
                 stdout=stdout,
                 stderr=stderr,
                 wall_time=wall_time,
                 agent_config=agent_config,
+                duplicate_deduped=dup_deduped,
+                duplicate_conflicts=dup_conflicts,
             )
 
         result.metadata.update(

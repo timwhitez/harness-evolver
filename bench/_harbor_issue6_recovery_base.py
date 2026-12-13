@@ -275,7 +275,11 @@ class HarborRunner(_base.HarborRunner):
             "harbor_returncode": returncode,
             "job_result_path": str(result_path),
             "agent_info": raw_attempt.get("agent_info"),
-            "model_config": self._model_config_metadata(agent_config, raw_attempt),
+            "model_config": (
+                {}
+                if model_conflict_reason
+                else self._model_config_metadata(agent_config, raw_attempt)
+            ),
             "task_metadata": self._task_metadata(raw_attempt),
             "raw_rewards": (
                 raw_attempt.get("verifier_result").get("rewards")

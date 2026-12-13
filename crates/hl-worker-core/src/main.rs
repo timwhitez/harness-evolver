@@ -2300,6 +2300,23 @@ fn is_lesson_field_boundary(lowered: &str) -> bool {
 }
 
 fn contains_hidden_verifier_marker(lowered: &str) -> bool {
+    let unprefixed = if lowered.starts_with('[') {
+        lowered
+            .find(']')
+            .map(|idx| lowered[idx + 1..].trim_start())
+            .unwrap_or(lowered)
+    } else {
+        lowered
+    };
+    if unprefixed.starts_with("## ")
+        && (unprefixed.contains(".txt")
+            || unprefixed.contains(".log")
+            || unprefixed.contains(".out")
+            || unprefixed.contains(".err")
+            || unprefixed.contains(".json"))
+    {
+        return true;
+    }
     lowered.contains("/tests/")
         || lowered.ends_with("/tests")
         || lowered.contains("/solutions/")

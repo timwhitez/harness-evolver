@@ -106,7 +106,7 @@ _PREVIOUS_ERROR_HIDDEN_VERIFIER_RE = re.compile(
     r"terminal[-_]?bench[-_]?tasks|"
     r"terminal[-_]?bench/[^\s;]+/(?:tests|solutions?|task\.toml)|"
     r"verifier_output|verifier/reward|reward\.txt|test_outputs\.py|tests/test\.sh|"
-    r"test-(?:stdout|stderr)\.txt|##\s*test-(?:stdout|stderr)\.txt|"
+    r"test-(?:stdout|stderr)\.txt|(?:^|\]\s*)##\s+[^\s]+\.(?:txt|log|out|err|json)\b|"
     r"\{\s*\"reward\"\s*:|"
     r"\bfailed\s+test_[^\s]+|::test_[A-Za-z0-9_]+|"
     r"\bpytest\b|\bassertionerror\b)",

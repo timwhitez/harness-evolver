@@ -265,21 +265,28 @@ def extract_condition_observation(source: Mapping[str, Any] | None) -> dict[str,
                 worker_configs.append(raw_w)
 
     fallback_model = str(merged_source.get("model_used") or merged_source.get("model") or "")
-    worker_dict, worker_scope, worker_partial, worker_conflict = _normalize_worker_config(
-        worker_configs[0] if worker_configs else None,
-        fallback_model=fallback_model,
-        raw_model_scope=worker_scopes[0] if worker_scopes else "",
-        extra_configs=worker_configs[1:],
-        extra_model_scopes=worker_scopes[1:],
+    has_model_conflict = bool(merged_source.get("model_identity_conflict")) or (
+        fallback_model.strip().lower() == "multiple"
     )
-    if worker_conflict:
-        conflicts["worker_config"] = worker_conflict
-        partial["worker_config"] = worker_conflict
-    elif worker_scope and worker_dict is not None:
-        values["worker_config"] = {"scope": worker_scope, "config": worker_dict}
-    elif worker_partial:
-        partial["worker_config"] = "partial_worker_config"
-        partial_worker = worker_partial
+    if has_model_conflict:
+        conflicts["worker_config"] = "conflicting_worker_config"
+        partial["worker_config"] = "conflicting_worker_config"
+    else:
+        worker_dict, worker_scope, worker_partial, worker_conflict = _normalize_worker_config(
+            worker_configs[0] if worker_configs else None,
+            fallback_model=fallback_model,
+            raw_model_scope=worker_scopes[0] if worker_scopes else "",
+            extra_configs=worker_configs[1:],
+            extra_model_scopes=worker_scopes[1:],
+        )
+        if worker_conflict:
+            conflicts["worker_config"] = worker_conflict
+            partial["worker_config"] = worker_conflict
+        elif worker_scope and worker_dict is not None:
+            values["worker_config"] = {"scope": worker_scope, "config": worker_dict}
+        elif worker_partial:
+            partial["worker_config"] = "partial_worker_config"
+            partial_worker = worker_partial
 
     task_split, split_partial = _normalize_task_split(merged_source)
     if task_split is not None:
