@@ -607,8 +607,11 @@ def test_issue_199_regression_verified_full_evidence_rejects_no_snapshots_receip
                 "lane": "full",
                 "returncode": 0,
                 "model_scope": scope,
+                "matched_snapshots": 0,
                 "no_comparable_snapshots": True,
-                "snapshots_verified": 0,
+                "snapshots_verified": False,
+                "project_tests_ran": True,
+                "project_tests_passed": True,
             }
         )
     )
@@ -630,8 +633,11 @@ def test_issue_199_regression_verified_full_evidence_rejects_no_snapshots_receip
                 "lane": "full",
                 "returncode": 0,
                 "model_scope": scope,
+                "matched_snapshots": 2,
                 "no_comparable_snapshots": False,
-                "snapshots_verified": 2,
+                "snapshots_verified": True,
+                "project_tests_ran": True,
+                "project_tests_passed": True,
             }
         )
     )

@@ -189,6 +189,8 @@ def _exit_code(result, dry_run: bool) -> int:
         return 1
     if getattr(result, "outcome_unknown", False):
         return 1
+    if getattr(result, "result_persistence_failed", False):
+        return 1
     if result.attempted:
         if result.upload_skipped:
             return 0
@@ -216,10 +218,7 @@ def _result_payload(result, args: argparse.Namespace, config) -> dict[str, Any]:
         "result_persistence_failed": bool(
             getattr(result, "result_persistence_failed", False)
         ),
-        "result_persisted": bool(
-            result.attempted
-            and not getattr(result, "result_persistence_failed", False)
-        ),
+        "result_persisted": bool(getattr(result, "result_persisted", False)),
         "evidence": result.evidence,
         "dry_run": args.dry_run,
         "harbor_upload": config.harbor_upload,

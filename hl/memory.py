@@ -505,21 +505,6 @@ class FileSystemMemory(MemoryStore):
             return text
         return "..." + text[-max_chars:]
 
-    def _list_trials_by_task_prefix(self, task_id: str) -> list[str]:
-        """Fast path for Harbor trial ids, which are written as <task>__<suffix>."""
-        pattern = f"{glob_escape(task_id)}__*"
-        trials: list[str] = []
-        for trial_dir in self.runs_dir.glob(pattern):
-            if not trial_dir.is_dir():
-                continue
-            result_path = trial_dir / "result.json"
-            if not result_path.exists():
-                continue
-            result = TrialResult.model_validate_json(result_path.read_text())
-            if result.task_id == task_id:
-                trials.append(trial_dir.name)
-        return sorted(trials)
-
     def record_summary(self, summary: TrialSummary) -> str:
         path = self.summaries_dir / f"{summary.summary_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -779,7 +764,7 @@ class FileSystemMemory(MemoryStore):
                 return True
         if source_summary_id and snapshot.source_summary_id != source_summary_id:
             return False
-        if isinstance(snapshot.previous_stable_snapshot, dict):
+        if source_summary_id and isinstance(snapshot.previous_stable_snapshot, dict):
             restored = RegressionSnapshot.model_validate(snapshot.previous_stable_snapshot)
             restored.validation_status = "stable"
             restored.pending_candidate = None
@@ -789,6 +774,7 @@ class FileSystemMemory(MemoryStore):
         snapshot.validation_status = "invalidated"
         snapshot.invalidation_reason = reason
         snapshot.pending_candidate = None
+        snapshot.previous_stable_snapshot = None
         self.save_regression(task_id, snapshot)
         return True
 

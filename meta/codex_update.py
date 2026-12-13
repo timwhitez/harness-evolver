@@ -683,7 +683,7 @@ class CodexUpdateEngine(UpdateEngine):
         diff_key = self._normalized_diff_key(diff_path)
         if diff_key is not None and diff_key in self._rolled_back_diff_paths:
             return True
-        path_obj = Path(diff_path)
+        path_obj = Path(diff_key) if diff_key is not None else Path(diff_path)
         if not path_obj.exists():
             return False
         rolled_back = self.reviewer.rollback(path_obj, patch_direction="forward")

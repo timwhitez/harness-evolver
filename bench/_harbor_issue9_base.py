@@ -946,6 +946,18 @@ class HarborRunner:
                 ),
             )
 
+        unique_all_trials, _, _ = self._deduplicate_trial_results(
+            [r for r in trial_results if isinstance(r, dict)]
+        )
+        raw_task_attempts = [
+            result
+            for result in trial_results
+            if isinstance(result, dict)
+            and self._trial_result_matches_task(result, task_id)
+        ]
+        deduped_task_attempts, dup_deduped, dup_conflicts = (
+            self._deduplicate_trial_results(raw_task_attempts)
+        )
         (
             score,
             verified,
@@ -958,15 +970,12 @@ class HarborRunner:
         incomplete_reasons = self._incomplete_job_reasons(
             job_result,
             task_id=task_id,
-            unique_all_trials=trial_results,
-            task_attempts=[
-                result
-                for result in trial_results
-                if isinstance(result, dict)
-                and self._trial_result_matches_task(result, task_id)
-            ],
+            unique_all_trials=unique_all_trials,
+            task_attempts=deduped_task_attempts,
             agent_config=agent_config,
         )
+        if dup_conflicts:
+            incomplete_reasons = [*incomplete_reasons, *dup_conflicts]
         if invalid_reward_reason:
             verified = False
             score = 0.0
@@ -982,6 +991,8 @@ class HarborRunner:
                     r.startswith(("job_has_running_trials", "job_has_pending_trials"))
                     for r in incomplete_reasons
                 )
+                else TrialStatus.ERROR
+                if dup_conflicts
                 else TrialStatus.UNVERIFIED
             )
         else:
@@ -1072,17 +1083,12 @@ class HarborRunner:
             "verified_pass_with_agent_exception": verified_pass_with_exception,
             "completion_hygiene_warning": verified_pass_with_exception,
             "post_completion_agent_exception": done_after_worker_completion,
-            "harbor_trial_result_count": len(trial_results),
+            "harbor_trial_result_count": len(unique_all_trials),
+            "duplicate_trial_results_deduplicated": dup_deduped,
             "job_result_status_counts": status_counts,
             "timeout_phase": timeout_phase,
-            "attempts_observed_for_task": len(
-                [
-                    result
-                    for result in trial_results
-                    if self._trial_result_matches_task(result, task_id)
-                ]
-            )
-            or len(trial_results),
+            "attempts_observed_for_task": len(deduped_task_attempts)
+            or len(unique_all_trials),
             "trial_metrics": trial_metrics,
             "token_usage_observation": self._token_usage_observation(selected),
         }
@@ -1265,14 +1271,31 @@ class HarborRunner:
             trial_path / "verifier" / "reward.txt",
             trial_path / "logs" / "verifier" / "reward.txt",
         ]
+        verified = False
+        invalid_reward_reason = ""
         for reward_path in reward_paths:
             if reward_path.exists():
                 verifier_output = reward_path.read_text(errors="replace").strip()
+                parsed_score: float | None = None
+                invalid_reason: str | None = None
                 try:
-                    score = float(verifier_output)
-                    status = TrialStatus.PASSED if score >= 1.0 else TrialStatus.FAILED
+                    raw_num = float(verifier_output)
                 except ValueError:
-                    status = TrialStatus.FAILED
+                    invalid_reason = (
+                        f"Invalid Harbor verifier reward.txt: non-numeric value {verifier_output!r}"
+                    )
+                else:
+                    parsed_score, invalid_reason = self._parse_reward_value(raw_num)
+                if invalid_reason:
+                    invalid_reward_reason = invalid_reason
+                    error_log.append(invalid_reason)
+                    score = 0.0
+                    verified = False
+                    status = TrialStatus.ERROR
+                elif parsed_score is not None:
+                    score = parsed_score
+                    verified = True
+                    status = TrialStatus.PASSED if score >= 1.0 else TrialStatus.FAILED
                 break
 
         return TrialResult(
@@ -1284,11 +1307,15 @@ class HarborRunner:
             score=score,
             error_log=error_log,
             wall_time_seconds=wall_time,
-            verified=bool(verifier_output),
+            verified=verified,
             verifier_output=verifier_output,
             harbor_stdout=stdout,
             harbor_stderr=stderr,
-            metadata={"model_config": self._model_config_metadata(agent_config)},
+            metadata={
+                "model_config": self._model_config_metadata(agent_config),
+                "invalid_verifier_reward": bool(invalid_reward_reason),
+                "invalid_verifier_reward_reason": invalid_reward_reason,
+            },
         )
 
     def run_batch(
@@ -2263,19 +2290,73 @@ class HarborRunner:
         return {"schema": "legacy", "status": "unknown"}
 
     @staticmethod
+    def _deduplicate_trial_results(
+        records: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int, list[str]]:
+        """Deduplicate identical trial records while surfacing conflicting same-name records."""
+        unique: list[dict[str, Any]] = []
+        seen_by_name: dict[str, str] = {}
+        seen_nameless: set[str] = set()
+        deduped = 0
+        conflicts: list[str] = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            canonical = json.dumps(
+                record,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            trial_name = str(record.get("trial_name") or "").strip()
+            if trial_name:
+                if trial_name in seen_by_name:
+                    if seen_by_name[trial_name] == canonical:
+                        deduped += 1
+                        continue
+                    conflicts.append(f"conflicting_duplicate_trial_name:{trial_name}")
+                    unique.append(record)
+                    continue
+                seen_by_name[trial_name] = canonical
+                unique.append(record)
+            else:
+                if canonical in seen_nameless:
+                    deduped += 1
+                    continue
+                seen_nameless.add(canonical)
+                unique.append(record)
+        return unique, deduped, conflicts
+
+    @classmethod
+    def _canonical_model_pair(cls, provider: str, model: str) -> tuple[str, str]:
+        p = str(provider or "").strip().lower()
+        m = str(model or "").strip()
+        if p in {"", "openai_compatible"} and "/" in m:
+            head, tail = m.split("/", 1)
+            head_l = head.strip().lower()
+            if head_l not in {"responses", "chat"}:
+                p = head_l
+                m = tail.strip()
+        elif p and "/" in m:
+            head, tail = m.split("/", 1)
+            head_l = head.strip().lower()
+            if (
+                head_l == p
+                or (p == "azure_openai" and head_l == "azure")
+                or (p == "azure" and head_l == "azure_openai")
+            ):
+                m = tail.strip()
+        m_lower = m.lower()
+        for api_prefix in ("responses/", "chat/completions/", "chat/"):
+            if m_lower.startswith(api_prefix):
+                m = m[len(api_prefix) :].strip()
+                break
+        return p, m
+
+    @staticmethod
     def _normalize_model_id_for_comparison(model: str, provider: str = "") -> str:
-        text = str(model or "").strip()
-        if not text:
-            return ""
-        for prefix in ("openai/responses/", "azure/responses/"):
-            if text.lower().startswith(prefix):
-                return text[len(prefix) :].strip()
-        if "/" in text:
-            head, tail = text.split("/", 1)
-            norm_prov = str(provider or "").strip().lower()
-            if head.lower() in {norm_prov, "openai", "openai_compatible", "anthropic", "azure", "azure_openai"}:
-                return tail.strip()
-        return text
+        _, norm_model = HarborRunner._canonical_model_pair(provider, model)
+        return norm_model
 
     @classmethod
     def _observed_model_identity(cls, trial: dict[str, Any]) -> tuple[str, str]:
@@ -2289,8 +2370,9 @@ class HarborRunner:
         name = str(model_info.get("name") or "").strip()
         if not provider and "/" in name:
             head, tail = name.split("/", 1)
-            provider = head.strip().lower()
-            name = tail.strip()
+            if head.strip().lower() not in {"responses", "chat"}:
+                provider = head.strip().lower()
+                name = tail.strip()
         return provider, name
 
     @classmethod
@@ -2318,15 +2400,18 @@ class HarborRunner:
             return ""
         cfg_provider = str(agent_config.get("provider") or "").strip().lower()
         cfg_model = str(agent_config.get("model") or "").strip()
-        if cfg_model and obs_model:
-            norm_cfg = cls._normalize_model_id_for_comparison(cfg_model, cfg_provider)
-            norm_obs = cls._normalize_model_id_for_comparison(obs_model, obs_provider)
-            if norm_cfg != norm_obs:
-                return (
-                    f"Configured model {cfg_model!r} conflicts with recorded Harbor "
-                    f"attempt model {obs_model!r}"
-                )
-        if cfg_provider and obs_provider and not cls._providers_compatible(cfg_provider, obs_provider):
+        eff_cfg_provider, norm_cfg = cls._canonical_model_pair(cfg_provider, cfg_model)
+        eff_obs_provider, norm_obs = cls._canonical_model_pair(obs_provider, obs_model)
+        if cfg_model and obs_model and norm_cfg != norm_obs:
+            return (
+                f"Configured model {cfg_model!r} conflicts with recorded Harbor "
+                f"attempt model {obs_model!r}"
+            )
+        if (
+            eff_cfg_provider
+            and eff_obs_provider
+            and not cls._providers_compatible(eff_cfg_provider, eff_obs_provider)
+        ):
             return (
                 f"Configured provider {cfg_provider!r} conflicts with recorded Harbor "
                 f"attempt provider {obs_provider!r}"

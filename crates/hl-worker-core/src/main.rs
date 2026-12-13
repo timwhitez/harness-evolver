@@ -2289,26 +2289,60 @@ fn render_task_prompt(
     join_non_empty(&sections)
 }
 
+fn is_lesson_field_boundary(lowered: &str) -> bool {
+    lowered.starts_with("agent_contribution=")
+        || lowered.starts_with("reusable_mechanism=")
+        || lowered.starts_with("failure mechanism detail:")
+        || lowered.starts_with("observed policy recurrence:")
+        || lowered.starts_with("historical dependency/toolchain")
+        || lowered.starts_with("loop_stop_condition=")
+        || lowered.starts_with("time_round_token_limit_driven=")
+}
+
+fn contains_hidden_verifier_marker(lowered: &str) -> bool {
+    lowered.contains("/tests/")
+        || lowered.ends_with("/tests")
+        || lowered.contains("/solutions/")
+        || lowered.contains("/solution/")
+        || lowered.ends_with("/solution")
+        || lowered.ends_with("/solutions")
+        || lowered.contains("terminal-bench-tasks")
+        || lowered.contains("verifier_output")
+        || lowered.contains("verifier/reward")
+        || lowered.contains("reward.txt")
+        || lowered.contains("test_outputs.py")
+        || lowered.contains("tests/test.sh")
+        || lowered.contains("test-stdout.txt")
+        || lowered.contains("test-stderr.txt")
+        || lowered.contains("\"reward\"")
+        || lowered.contains("failed test_")
+        || lowered.contains("::test_")
+        || lowered.contains("assertionerror")
+        || lowered.contains("pytest")
+        || lowered.contains("task.toml")
+}
+
 fn sanitize_previous_error_entry(raw: &str) -> String {
     let mut kept_clauses = Vec::new();
+    let mut skipping_verifier_failure = false;
     for clause in raw.split(';') {
         let trimmed = clause.trim();
         if trimmed.is_empty() {
             continue;
         }
         let lowered = trimmed.to_lowercase();
-        if lowered.starts_with("verifier_failure=")
-            || lowered.contains("/tests/")
-            || lowered.ends_with("/tests")
-            || lowered.contains("/solutions/")
-            || lowered.contains("/solution/")
-            || lowered.contains("terminal-bench-tasks")
-            || lowered.contains("verifier_output")
-            || lowered.contains("reward.txt")
-            || lowered.contains("test_outputs.py")
-            || lowered.contains("tests/test.sh")
-            || lowered.contains("task.toml")
-        {
+        if lowered.starts_with("verifier_failure=") {
+            skipping_verifier_failure = true;
+            continue;
+        }
+        if skipping_verifier_failure {
+            if is_lesson_field_boundary(&lowered) {
+                skipping_verifier_failure = false;
+            } else {
+                continue;
+            }
+        }
+        if contains_hidden_verifier_marker(&lowered) {
             continue;
         }
         let sanitized_tokens: Vec<String> = trimmed

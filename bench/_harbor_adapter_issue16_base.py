@@ -102,12 +102,23 @@ def _terminal_environment_unavailable_text(
 
 
 _PREVIOUS_ERROR_HIDDEN_VERIFIER_RE = re.compile(
-    r"(?i)(?:^|\b)(?:"
-    r"/tests(?:/|\b)|/solutions?(?:/|\b)|terminal[-_]?bench[-_]?tasks|"
+    r"(?:(?:^|[\s\"'`(\[=:;,])(?:/tests(?:/|[\s\"'`)\]:;,]|$)|/solutions?(?:/|[\s\"'`)\]:;,]|$))|"
+    r"terminal[-_]?bench[-_]?tasks|"
     r"terminal[-_]?bench/[^\s;]+/(?:tests|solutions?|task\.toml)|"
-    r"verifier_output|reward\.txt|test_outputs\.py|tests/test\.sh|"
-    r"pytest\s+/tests"
-    r")"
+    r"verifier_output|verifier/reward|reward\.txt|test_outputs\.py|tests/test\.sh|"
+    r"test-(?:stdout|stderr)\.txt|##\s*test-(?:stdout|stderr)\.txt|"
+    r"\{\s*\"reward\"\s*:|"
+    r"\bfailed\s+test_[^\s]+|::test_[A-Za-z0-9_]+|"
+    r"\bpytest\b|\bassertionerror\b)",
+    re.IGNORECASE,
+)
+_PREVIOUS_ERROR_VERIFIER_FAILURE_RE = re.compile(
+    r"(?:^|;\s*)verifier_failure=.*?"
+    r"(?=;\s*(?:agent_contribution=|reusable_mechanism=|"
+    r"Failure mechanism detail:|Observed policy recurrence:|"
+    r"Historical dependency/toolchain|loop_stop_condition=|"
+    r"time_round_token_limit_driven=)|$)",
+    re.IGNORECASE | re.DOTALL,
 )
 _PREVIOUS_ERROR_HOST_PATH_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_])/(?:root|home|Users|tmp|var|etc|opt|srv|private|host)/[^\s;,'\"<>)}\]]+|"
@@ -123,6 +134,20 @@ _PREVIOUS_ERROR_SECRET_RE = re.compile(
 _PREVIOUS_ERROR_LESSON_TASK_RE = re.compile(
     r"^Historical analysis lesson from [^\s:]+ for ([^:\s;]+)\s*:"
 )
+
+
+def _lesson_matches_task(lesson_task: str, expected_task: str) -> bool:
+    lt = str(lesson_task or "").strip()
+    et = str(expected_task or "").strip()
+    if not et or et.lower() == "unknown" or not lt:
+        return True
+    if lt == et:
+        return True
+    if lt.endswith(f"/{et}") or lt.endswith(f"::{et}"):
+        return True
+    if et.endswith(f"/{lt}") or et.endswith(f"::{lt}"):
+        return True
+    return False
 
 
 def sanitize_worker_previous_errors(
@@ -166,14 +191,20 @@ def sanitize_worker_previous_errors(
         if not raw_text:
             continue
         lesson_match = _PREVIOUS_ERROR_LESSON_TASK_RE.match(raw_text)
-        if lesson_match and expected_task:
-            lesson_task = lesson_match.group(1).strip()
-            if lesson_task and lesson_task != expected_task:
-                continue
+        if lesson_match and not _lesson_matches_task(lesson_match.group(1), expected_task):
+            continue
 
-        # Filter out verifier_failure clauses and hidden-verifier lines/clauses.
+        # Strip verifier_failure=... across embedded semicolons up to the next
+        # structured lesson field boundary (or end of string).
+        stripped_text = _PREVIOUS_ERROR_VERIFIER_FAILURE_RE.sub("", raw_text).strip(" ;")
+        if not stripped_text:
+            continue
+        # Drop non-lesson raw entries that carry hidden verifier traces/outputs.
+        if not lesson_match and _PREVIOUS_ERROR_HIDDEN_VERIFIER_RE.search(stripped_text):
+            continue
+
         kept_clauses: list[str] = []
-        for clause in raw_text.split(";"):
+        for clause in stripped_text.split(";"):
             cleaned_clause = " ".join(clause.split()).strip()
             if not cleaned_clause:
                 continue

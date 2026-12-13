@@ -103,6 +103,7 @@ class HLAgent:
     def __post_init__(self):
         if len(self.tool_registry) == 0:
             self._register_default_tools()
+        self._bound_todo_store_id: int | None = id(self.todo_store)
 
     @property
     def max_turns(self) -> int:
@@ -248,7 +249,12 @@ class HLAgent:
         current_snapshot = tuple(
             (item.id, item.content, item.status) for item in self.todo_store.items
         )
-        caller_prepopulated = (
+        todo_replaced_before_first_run = (
+            self._last_todo_store_id is None
+            and getattr(self, "_bound_todo_store_id", None) is not None
+            and id(self.todo_store) != self._bound_todo_store_id
+        )
+        caller_prepopulated = todo_replaced_before_first_run or (
             self._last_todo_store_id is not None
             and (
                 id(self.todo_store) != self._last_todo_store_id
@@ -263,6 +269,17 @@ class HLAgent:
         if switching_tasks:
             self.todo_store = TodoStore()
 
+        # If the caller registered custom todo_read/todo_write tools bound to a
+        # custom TodoStore without replacing agent.todo_store, adopt that store
+        # on the initial run instead of overwriting the tools with an empty store.
+        if not switching_tasks and not caller_prepopulated:
+            for tool_name in ("todo_read", "todo_write"):
+                tool = self.tool_registry.get(tool_name)
+                tool_store = getattr(tool, "store", None) if tool is not None else None
+                if tool_store is not None and tool_store is not self.todo_store:
+                    self.todo_store = tool_store
+                    break
+
         for tool_name in ("todo_read", "todo_write"):
             tool = self.tool_registry.get(tool_name)
             if tool is None or not hasattr(tool, "store"):
@@ -273,6 +290,7 @@ class HLAgent:
                 or getattr(tool, "store", None) is previous_store
             ):
                 tool.store = self.todo_store
+        self._bound_todo_store_id = id(self.todo_store)
 
     def _run_rust_core(
         self,

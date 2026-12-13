@@ -49,7 +49,7 @@ from hl.goals import (
 from hl.memory import FileSystemMemory
 from hl.model_scope import model_config_from_trial, model_scope_from_trial
 from hl.regression_split import is_holdout_task, partition_holdout_tasks
-from hl.task_identity import DatasetTaskResolver
+from hl.task_identity import DatasetTaskResolver, resolve_trial_task_identity
 from hl.system import HeuristicSystem
 from hl.types import (
     CandidatePromotionDecision,
@@ -190,12 +190,26 @@ class HLLoop:
                     self.memory.task_historical_analysis_lessons(task_id)
                 )
 
-            # Inject previous errors into context (HL feedback)
+            # Inject previous errors into context (HL feedback), stripping raw
+            # hidden Harbor verifier outputs/logs so verifier test assertions
+            # never leak into the Worker prompt.
             previous_trials = self.memory.list_trials(task_id)
             if previous_trials:
                 last_trial = self.memory.get_trial(previous_trials[-1])
                 if last_trial.status != TrialStatus.PASSED:
-                    previous_errors.extend(last_trial.error_log)
+                    verifier_output_blob = str(getattr(last_trial, "verifier_output", "") or "").strip()
+                    verifier_logs_blob = str(
+                        (getattr(last_trial, "metadata", {}) or {}).get("verifier_logs") or ""
+                    ).strip()
+                    for err in last_trial.error_log:
+                        err_text = str(err or "").strip()
+                        if not err_text:
+                            continue
+                        if verifier_output_blob and err_text == verifier_output_blob[:4000]:
+                            continue
+                        if verifier_logs_blob and err_text == verifier_logs_blob[:4000]:
+                            continue
+                        previous_errors.append(err_text)
             if previous_errors:
                 context["previous_errors"] = previous_errors
             run_specs.append((index, task_id, instruction, context))
@@ -1441,11 +1455,34 @@ def _validate_stage_receipt_tasks(
         if not raw_tid:
             errors.append(f"{stage_name}_{role}_missing_task_id_at_{idx}")
             continue
-        resolved = resolver.resolve(raw_tid)
+        if isinstance(trial, Mapping):
+            from hl.types import TaskDifficulty, TaskDomain
+
+            meta = trial.get("metadata") if isinstance(trial.get("metadata"), Mapping) else {}
+            probe = TrialResult(
+                trial_id=str(trial.get("trial_id") or f"{stage_name}_{idx}"),
+                task_id=raw_tid,
+                task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+                task_difficulty=TaskDifficulty.MEDIUM,
+                status=TrialStatus.UNVERIFIED,
+                metadata=dict(meta),
+            )
+            resolved = resolve_trial_task_identity(probe, resolver)
+        else:
+            resolved = resolve_trial_task_identity(trial, resolver)
         if resolved.status != "resolved" or not resolved.canonical_id:
-            errors.append(f"{stage_name}_{role}_unresolved_task_id:{raw_tid}")
+            errors.append(
+                f"{stage_name}_{role}_unresolved_task_id:{raw_tid}({resolved.status})"
+            )
             continue
         cid = resolved.canonical_id
+        if (
+            cid not in expected_set
+            and resolved.bare_name
+            and resolved.bare_name in expected_set
+            and not resolved.in_dataset
+        ):
+            cid = resolved.bare_name
         if cid in observed:
             duplicates.append(cid)
         observed.add(cid)

@@ -153,6 +153,8 @@ def update_frontier(
             continue
 
         effective_score = score if verified else 0.0
+        if not is_verified_pass and effective_score >= 1.0:
+            effective_score = 0.0
         previous_best = _safe_float(entry.get("best_score"), default=-1.0)
         if previous_best >= 1.0 and not is_verified_pass and active_packet_id:
             regressions = entry.setdefault("regressed_after_packet", [])
@@ -165,7 +167,9 @@ def update_frontier(
         entry["last_trial_id"] = str(getattr(trial, "trial_id", "") or "")
         entry["last_summary_id"] = summary_id
         entry["last_status"] = status
-        if verified and effective_score > previous_best:
+        if verified and effective_score > previous_best and (
+            is_verified_pass or effective_score < 1.0
+        ):
             entry["best_score"] = effective_score
             entry["best_trial_id"] = str(getattr(trial, "trial_id", "") or "")
             entry["best_packet_id"] = active_packet_id
@@ -185,27 +189,45 @@ def write_frontier(path: str | Path, frontier: dict[str, Any]) -> Path:
     return frontier_file
 
 
+def _entry_has_observed_attempt(entry: Mapping[str, Any]) -> bool:
+    if "attempts" in entry:
+        return int(entry.get("attempts") or 0) > 0
+    return _safe_float(entry.get("best_score"), default=-1.0) >= 0.0
+
+
 def frontier_aggregate(frontier: dict[str, Any]) -> dict[str, Any]:
     tasks = frontier.get("tasks") if isinstance(frontier, dict) else {}
     if not isinstance(tasks, dict):
         tasks = {}
-    total = len(tasks)
-    solved = sum(1 for entry in tasks.values() if _safe_float(entry.get("best_score")) >= 1.0)
-    regressed = sum(
+    observed_entries = [
+        entry
+        for entry in tasks.values()
+        if isinstance(entry, Mapping) and _entry_has_observed_attempt(entry)
+    ]
+    infra_only_count = sum(
         1
         for entry in tasks.values()
+        if isinstance(entry, Mapping) and not _entry_has_observed_attempt(entry)
+    )
+    total = len(observed_entries)
+    solved = sum(
+        1 for entry in observed_entries if _safe_float(entry.get("best_score")) >= 1.0
+    )
+    regressed = sum(
+        1
+        for entry in observed_entries
         if entry.get("regressed_after_packet")
     )
     volatile = sum(
         1
-        for entry in tasks.values()
+        for entry in observed_entries
         if int(entry.get("passes") or 0) > 0 and int(entry.get("failures") or 0) > 0
     )
     return {
         "tasks": total,
         "solved_tasks": solved,
         "frontier_score": round(
-            sum(max(0.0, _safe_float(entry.get("best_score"))) for entry in tasks.values())
+            sum(max(0.0, _safe_float(entry.get("best_score"))) for entry in observed_entries)
             / total,
             4,
         )
@@ -213,6 +235,7 @@ def frontier_aggregate(frontier: dict[str, Any]) -> dict[str, Any]:
         else 0.0,
         "regressed_tasks": regressed,
         "volatile_tasks": volatile,
+        "infra_only_tasks": infra_only_count,
     }
 
 
@@ -311,18 +334,24 @@ def evaluate_change_manifest(
         if isinstance(raw_before, dict) and raw_before:
             prev_last = _optional_float(raw_before.get("last_score"))
             prev_best = _optional_float(raw_before.get("best_score"))
-            if prev_last is not None and prev_best is not None:
-                baseline_available = True
-                baseline_status = "observed"
-                baseline_reason = ""
-                previous_score: float | None = prev_last
-                previous_best: float | None = prev_best
-            else:
+            if prev_last is None or prev_best is None:
                 baseline_available = False
                 baseline_status = "unavailable"
                 baseline_reason = "incomplete_before_entry"
                 previous_score = None
                 previous_best = None
+            elif not _entry_has_observed_attempt(raw_before):
+                baseline_available = False
+                baseline_status = "unavailable"
+                baseline_reason = "infra_only_before_entry"
+                previous_score = None
+                previous_best = None
+            else:
+                baseline_available = True
+                baseline_status = "observed"
+                baseline_reason = ""
+                previous_score = prev_last
+                previous_best = prev_best
         else:
             baseline_available = False
             baseline_status = "unavailable"
@@ -858,30 +887,82 @@ def _check_promotion_comparability(
         reasons.append(f"incomparable_{dim}")
 
     # Also catch explicit model/provider conflicts when one or both sides only
-    # recorded a partial worker identity (e.g., model_used without provider).
-    if "incomparable_worker_config" not in reasons:
-        def _worker_hints(merged: Mapping[str, Any], obs_list: list[dict[str, Any]]) -> dict[str, set[str]]:
-            hints: dict[str, set[str]] = {}
-            wc = (merged.get("conditions") or {}).get("worker_config")
-            if isinstance(wc, Mapping) and isinstance(wc.get("config"), Mapping):
-                for k, v in wc["config"].items():
-                    if v:
-                        hints.setdefault(str(k), set()).add(str(v))
-            for obs in obs_list:
-                for k, v in (obs.get("partial_worker") or {}).items():
-                    if v:
-                        hints.setdefault(str(k), set()).add(str(v))
-            return hints
+    # recorded a partial worker identity (e.g., model_used without provider),
+    # mixed models within a single arm, or swapped models across matched task pairs.
+    def _single_obs_worker_hints(obs: Mapping[str, Any]) -> dict[str, str]:
+        hints: dict[str, str] = {}
+        wc = (obs.get("conditions") or {}).get("worker_config")
+        if isinstance(wc, Mapping) and isinstance(wc.get("config"), Mapping):
+            for k, v in wc["config"].items():
+                if v:
+                    hints[str(k)] = str(v)
+        for k, v in (obs.get("partial_worker") or {}).items():
+            if v and str(k) not in hints:
+                hints[str(k)] = str(v)
+        return hints
 
-        b_hints = _worker_hints(base_merged, base_obs)
-        c_hints = _worker_hints(cand_merged, cand_obs)
+    def _arm_worker_hints(
+        merged: Mapping[str, Any],
+        obs_list: list[dict[str, Any]],
+    ) -> dict[str, set[str]]:
+        hints: dict[str, set[str]] = {}
+        wc = (merged.get("conditions") or {}).get("worker_config")
+        if isinstance(wc, Mapping) and isinstance(wc.get("config"), Mapping):
+            for k, v in wc["config"].items():
+                if v:
+                    hints.setdefault(str(k), set()).add(str(v))
+        for obs in obs_list:
+            for k, v in _single_obs_worker_hints(obs).items():
+                hints.setdefault(k, set()).add(v)
+        return hints
+
+    b_hints = _arm_worker_hints(base_merged, base_obs)
+    c_hints = _arm_worker_hints(cand_merged, cand_obs)
+    for key, vals in sorted(b_hints.items()):
+        if len(vals) > 1:
+            reasons.append(f"baseline_conflicting_worker_config:{key}")
+    for key, vals in sorted(c_hints.items()):
+        if len(vals) > 1:
+            reasons.append(f"candidate_conflicting_worker_config:{key}")
+    if "incomparable_worker_config" not in reasons:
         for key in sorted(set(b_hints) & set(c_hints)):
             if b_hints[key] != c_hints[key]:
                 reasons.append(f"incomparable_worker_config:{key}")
                 break
 
-    # Also catch one-sided missing dimension conflicts when partial hints differ
-    # or when known condition differs across matched pairs per task.
+    # Verify per-task paired comparability so models/conditions swapped across
+    # tasks cannot look identical at the set level.
+    base_by_task: dict[str, list[dict[str, Any]]] = {}
+    cand_by_task: dict[str, list[dict[str, Any]]] = {}
+    for trial, obs in zip(baseline_trials, base_obs):
+        tid = (
+            str(trial.get("task_id") or "")
+            if isinstance(trial, Mapping)
+            else str(getattr(trial, "task_id", "") or "")
+        ).strip()
+        if tid:
+            base_by_task.setdefault(tid, []).append(obs)
+    for trial, obs in zip(candidate_trials, cand_obs):
+        tid = (
+            str(trial.get("task_id") or "")
+            if isinstance(trial, Mapping)
+            else str(getattr(trial, "task_id", "") or "")
+        ).strip()
+        if tid:
+            cand_by_task.setdefault(tid, []).append(obs)
+    for tid in sorted(set(base_by_task) & set(cand_by_task)):
+        tb_merged = merge_condition_observations(base_by_task[tid])
+        tc_merged = merge_condition_observations(cand_by_task[tid])
+        pair_cmp = compare_evaluation_applicability(tb_merged, tc_merged)
+        for dim in pair_cmp.get("mismatched_dimensions") or []:
+            reasons.append(f"incomparable_{dim}")
+        tb_hints = _arm_worker_hints(tb_merged, base_by_task[tid])
+        tc_hints = _arm_worker_hints(tc_merged, cand_by_task[tid])
+        for key in sorted(set(tb_hints) & set(tc_hints)):
+            if tb_hints[key] != tc_hints[key]:
+                reasons.append(f"incomparable_worker_config:{key}")
+                break
+
     return sorted(set(reasons))
 
 

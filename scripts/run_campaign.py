@@ -1322,6 +1322,7 @@ def main() -> int:
                     summary=summary,
                     all_task_ids=campaign_tasks,
                     agent_runner=runner,
+                    model_scope=agent_model_scope,
                     diagnostic_slice_size=getattr(
                         args,
                         "two_speed_diagnostic_slice_size",
@@ -1374,6 +1375,7 @@ def main() -> int:
             and pre_full_regression_proof is not None
             and pre_full_regression_proof.get("verified")
             and pre_full_regression_proof.get("model_scope") == agent_model_scope
+            and bool(pre_full_regression_proof.get("worktree_fingerprint"))
             and _regression_worktree_fingerprint()
             == pre_full_regression_proof.get("worktree_fingerprint")
         ):
@@ -2419,6 +2421,45 @@ def _resolve_paired_baseline_trials(
     return list(baseline_by_task.values()), "paired_incomplete"
 
 
+def _resolve_two_speed_stage_baselines(
+    memory: Any,
+    task_ids: Sequence[str],
+    *,
+    model_scope: str = "",
+) -> list[Any] | None:
+    """Resolve the newest same-scope pre-update baseline trial for each stage task."""
+    if not task_ids or not hasattr(memory, "list_trials") or not hasattr(memory, "get_trial"):
+        return None
+    from hl.model_scope import model_scope_from_trial, model_scope_matches
+    from hl.types import trial_is_infrastructure_failure
+
+    matched: list[Any] = []
+    for task_id in task_ids:
+        try:
+            trial_ids = memory.list_trials(task_id)
+        except Exception:
+            trial_ids = []
+        chosen = None
+        for tid in reversed(trial_ids):
+            try:
+                candidate = memory.get_trial(tid)
+            except (FileNotFoundError, OSError, ValueError):
+                continue
+            if trial_is_infrastructure_failure(candidate):
+                continue
+            if model_scope:
+                cand_scope = model_scope_from_trial(candidate)
+                if cand_scope and not model_scope_matches(cand_scope, model_scope):
+                    continue
+            chosen = candidate
+            break
+        if chosen is not None:
+            matched.append(chosen)
+    if len(matched) == len(task_ids):
+        return matched
+    return None
+
+
 def _run_campaign_two_speed_validation(
     *,
     loop: Any,
@@ -2439,31 +2480,89 @@ def _run_campaign_two_speed_validation(
     holdout_fraction: float = 0.2,
     holdout_seed: int = 0,
     require_efficiency: bool = False,
+    model_scope: str = "",
     token_weights: Any = None,
     rate_card: Any = None,
     non_inferiority_gate: Any = None,
     preflight_kwargs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Campaign-reachable two-speed candidate validation funnel with recorded receipt."""
-    funnel_result = loop.run_two_speed_validation(
-        all_task_ids=all_task_ids,
-        diagnostic_slice_tasks=diagnostic_slice_tasks,
-        held_out_tasks=held_out_tasks,
-        diagnostic_slice_size=diagnostic_slice_size,
-        holdout_fraction=holdout_fraction,
-        holdout_seed=holdout_seed,
-        diagnostic_runner=diagnostic_runner,
-        held_out_runner=held_out_runner,
-        agent_runner=agent_runner,
-        diagnostic_baseline_trials=diagnostic_baseline_trials,
-        held_out_baseline_trials=held_out_baseline_trials,
-        non_inferiority_gate=non_inferiority_gate,
-        token_weights=token_weights,
-        rate_card=rate_card,
-        require_efficiency_on_slice=require_efficiency,
-        require_efficiency_on_holdout=require_efficiency,
-        preflight_kwargs=preflight_kwargs,
+    from hl.loop import TwoSpeedFunnelResult
+    from hl.regression_split import partition_holdout_tasks
+
+    resolved_diag_tasks = (
+        list(diagnostic_slice_tasks) if diagnostic_slice_tasks is not None else None
     )
+    resolved_holdout_tasks = (
+        list(held_out_tasks) if held_out_tasks is not None else None
+    )
+    if (resolved_diag_tasks is None or resolved_holdout_tasks is None) and all_task_ids:
+        held_in, held_out = partition_holdout_tasks(
+            list(all_task_ids),
+            fraction=holdout_fraction,
+            seed=holdout_seed,
+        )
+        if resolved_diag_tasks is None:
+            resolved_diag_tasks = (
+                list(held_in[:diagnostic_slice_size])
+                if diagnostic_slice_size is not None and diagnostic_slice_size > 0
+                else list(held_in)
+            )
+        if resolved_holdout_tasks is None:
+            resolved_holdout_tasks = list(held_out)
+
+    eff_diag_baselines = (
+        list(diagnostic_baseline_trials)
+        if diagnostic_baseline_trials is not None
+        else _resolve_two_speed_stage_baselines(
+            memory,
+            resolved_diag_tasks or [],
+            model_scope=model_scope,
+        )
+    )
+    eff_holdout_baselines = (
+        list(held_out_baseline_trials)
+        if held_out_baseline_trials is not None
+        else _resolve_two_speed_stage_baselines(
+            memory,
+            resolved_holdout_tasks or [],
+            model_scope=model_scope,
+        )
+    )
+
+    if require_efficiency and not eff_diag_baselines:
+        funnel_result = TwoSpeedFunnelResult(
+            promoted=False,
+            stopped_at_stage="diagnostic_slice",
+            preflight=None,
+            diagnostic_slice_tasks=list(resolved_diag_tasks or []),
+            held_out_tasks=list(resolved_holdout_tasks or []),
+            diagnostic_slice_ran=False,
+            held_out_ran=False,
+            reasons=[
+                "diagnostic_slice_insufficient_evidence:missing_baseline_for_efficiency_promotion",
+            ],
+        )
+    else:
+        funnel_result = loop.run_two_speed_validation(
+            all_task_ids=all_task_ids,
+            diagnostic_slice_tasks=resolved_diag_tasks,
+            held_out_tasks=resolved_holdout_tasks,
+            diagnostic_slice_size=diagnostic_slice_size,
+            holdout_fraction=holdout_fraction,
+            holdout_seed=holdout_seed,
+            diagnostic_runner=diagnostic_runner,
+            held_out_runner=held_out_runner,
+            agent_runner=agent_runner,
+            diagnostic_baseline_trials=eff_diag_baselines,
+            held_out_baseline_trials=eff_holdout_baselines,
+            non_inferiority_gate=non_inferiority_gate,
+            token_weights=token_weights,
+            rate_card=rate_card,
+            require_efficiency_on_slice=require_efficiency,
+            require_efficiency_on_holdout=require_efficiency,
+            preflight_kwargs=preflight_kwargs,
+        )
     record: dict[str, Any] = {
         "summary_id": str(getattr(summary, "summary_id", "") or ""),
         "recorded_at": datetime.now().isoformat(),
@@ -2472,6 +2571,8 @@ def _run_campaign_two_speed_validation(
             "holdout_seed": holdout_seed,
             "diagnostic_slice_size": diagnostic_slice_size,
             "require_efficiency": require_efficiency,
+            "diagnostic_baseline_count": len(eff_diag_baselines or []),
+            "held_out_baseline_count": len(eff_holdout_baselines or []),
         },
         **funnel_result.to_dict(),
     }
@@ -10401,7 +10502,11 @@ def _regression_worktree_fingerprint() -> str:
             text=True,
             timeout=10,
         )
+        if diff_proc.returncode != 0 or status_proc.returncode != 0:
+            return ""
     except (OSError, subprocess.SubprocessError):
+        return ""
+    if not head:
         return ""
     digest = hashlib.sha256(
         (diff_proc.stdout + "\n---\n" + status_proc.stdout).encode("utf-8", errors="replace")
@@ -10438,15 +10543,34 @@ def _regression_verified_full_evidence(
         parsed_receipts.append(payload)
 
     if parsed_receipts:
-        total_verified = 0
+        total_matched = 0
         for receipt in parsed_receipts:
             if receipt.get("lane") != "full" or receipt.get("returncode") != 0:
                 return False
-            receipt_scope = str(receipt.get("model_scope") or "")
-            if model_scope and receipt_scope and not model_scope_matches(receipt_scope, model_scope):
+            receipt_scope = str(receipt.get("model_scope") or "").strip()
+            if model_scope:
+                if not receipt_scope or not model_scope_matches(receipt_scope, model_scope):
+                    return False
+            if (
+                receipt.get("project_tests_ran") is not True
+                or receipt.get("project_tests_passed") is not True
+            ):
                 return False
-            total_verified += int(receipt.get("snapshots_verified") or 0)
-        return total_verified > 0
+            raw_matched = receipt.get("matched_snapshots")
+            raw_verified = receipt.get("snapshots_verified")
+            if type(raw_matched) is int:
+                if raw_matched < 0:
+                    return False
+                if raw_matched > 0:
+                    if raw_verified is not True or receipt.get("no_comparable_snapshots") is True:
+                        return False
+                    total_matched += raw_matched
+            elif type(raw_verified) is int:
+                if raw_verified > 0 and receipt.get("no_comparable_snapshots") is not True:
+                    total_matched += raw_verified
+            else:
+                return False
+        return total_matched > 0
 
     for res in results:
         lowered = (res.stdout or "").lower()

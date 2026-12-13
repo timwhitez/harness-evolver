@@ -50,6 +50,7 @@ class SubmitGateResult:
     terminal: bool = False
     intent_persisted: bool = False
     outcome_unknown: bool = False
+    result_persisted: bool = False
     result_persistence_failed: bool = False
     evidence: dict[str, Any] = field(default_factory=dict)
 
@@ -275,7 +276,9 @@ class SubmitGate:
     def _persist_result(self, gate: SubmitGateResult, result: dict[str, Any]) -> None:
         try:
             write_exclusive_json(Path(gate.result_path), result)
+            gate.result_persisted = True
         except (OSError, ValueError, TypeError) as exc:
+            gate.result_persisted = False
             gate.result_persistence_failed = True
             gate.reasons.append(f"submit result persistence failed; durable intent retained: {exc}")
 

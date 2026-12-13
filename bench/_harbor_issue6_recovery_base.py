@@ -85,12 +85,46 @@ class HarborRunner(_base.HarborRunner):
             )
             exact = self._matching_trial_results(trial_results, task_id)
             if len(exact) == 1:
-                result.metadata.update(harbor_worker_metrics(exact[0]))
+                raw_single = exact[0]
+                result.metadata.update(harbor_worker_metrics(raw_single))
                 result.turn_count = result.metadata["turn_count"]
+                if not result.token_usage:
+                    recovered_usage = self._token_usage(raw_single)
+                    if recovered_usage:
+                        result.token_usage = recovered_usage
                 if "token_usage_observation" not in result.metadata:
-                    result.metadata["token_usage_observation"] = self._token_usage_observation(
-                        exact[0]
-                    )
+                    obs = dict(self._token_usage_observation(raw_single))
+                    if not result.token_usage and obs.get("status") == "complete":
+                        obs = {
+                            "schema": str(obs.get("schema") or "legacy"),
+                            "status": "unknown",
+                            "unknown_fields": ["input", "cache", "output"],
+                        }
+                    result.metadata["token_usage_observation"] = obs
+                _, _, _, _, invalid_reward_reason = self._parse_harbor_verifier_result(
+                    raw_single,
+                    job_path,
+                )
+                if invalid_reward_reason:
+                    result.verified = False
+                    result.score = 0.0
+                    result.status = _base.TrialStatus.ERROR
+                    result.metadata["invalid_verifier_reward"] = True
+                    result.metadata["invalid_verifier_reward_reason"] = invalid_reward_reason
+                    if invalid_reward_reason not in result.error_log:
+                        result.error_log.append(invalid_reward_reason)
+                model_conflict_reason = self._model_identity_conflict_reason(
+                    agent_config,
+                    raw_single,
+                )
+                if model_conflict_reason:
+                    result.verified = False
+                    result.status = _base.TrialStatus.ERROR
+                    result.metadata["model_identity_conflict"] = True
+                    result.metadata["model_identity_conflict_reason"] = model_conflict_reason
+                    result.metadata["model_config"] = {}
+                    if model_conflict_reason not in result.error_log:
+                        result.error_log.append(model_conflict_reason)
             return result
 
         ordered_raw = sorted(matching, key=self._attempt_sort_key)

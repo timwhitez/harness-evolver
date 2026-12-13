@@ -137,10 +137,10 @@ def analysis_summary_paths(
 ) -> list[Path]:
     if campaign_id:
         base = analysis_root / campaign_id
-        paths = sorted(base.glob("summary_*/summary.json"), key=_summary_sort_key)
+        paths = sorted(base.glob("*summary_*/summary.json"), key=_summary_sort_key)
     else:
         paths = sorted(
-            analysis_root.glob("*/summary_*/summary.json"),
+            analysis_root.glob("*/*summary_*/summary.json"),
             key=lambda path: (path.parent.parent.name, _summary_sort_key(path)),
         )
     if max_summaries is not None and max_summaries > 0:
@@ -445,7 +445,9 @@ def _is_guardish_policy(name: str) -> bool:
 
 def _summary_sort_key(path: Path) -> tuple[int, str]:
     text = path.parent.name
-    match = re.search(r"(\d+)$", text)
+    match = re.search(r"summary_(\d+)", text)
+    if not match:
+        match = re.search(r"(\d+)$", text)
     return (int(match.group(1)) if match else 0, text)
 
 
