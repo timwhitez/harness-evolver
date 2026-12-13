@@ -132,7 +132,7 @@ _PREVIOUS_ERROR_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _PREVIOUS_ERROR_LESSON_TASK_RE = re.compile(
-    r"^Historical analysis lesson from [^\s:]+ for ([^:\s;]+)\s*:"
+    r"^Historical analysis lesson from [^\s:]+ for ((?:[^:\s;]|::)+)\s*:"
 )
 
 

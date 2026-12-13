@@ -2570,8 +2570,13 @@ def _run_campaign_two_speed_validation(
     preflight_kwargs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Campaign-reachable two-speed candidate validation funnel with recorded receipt."""
-    from hl.loop import TwoSpeedFunnelResult
-    from hl.regression_split import partition_holdout_tasks
+    from hl.loop import (
+        TwoSpeedFunnelResult,
+        _validate_diagnostic_slice_size,
+        select_disjoint_diagnostic_slice,
+    )
+
+    _validate_diagnostic_slice_size(diagnostic_slice_size)
 
     def _tag_two_speed_trial(trial: Any) -> Any:
         meta = getattr(trial, "metadata", None)
@@ -2616,19 +2621,16 @@ def _run_campaign_two_speed_validation(
         list(held_out_tasks) if held_out_tasks is not None else None
     )
     if (resolved_diag_tasks is None or resolved_holdout_tasks is None) and all_task_ids:
-        held_in, held_out = partition_holdout_tasks(
+        auto_diag, auto_holdout = select_disjoint_diagnostic_slice(
             list(all_task_ids),
-            fraction=holdout_fraction,
-            seed=holdout_seed,
+            holdout_fraction=holdout_fraction,
+            holdout_seed=holdout_seed,
+            diagnostic_slice_size=diagnostic_slice_size,
         )
         if resolved_diag_tasks is None:
-            resolved_diag_tasks = (
-                list(held_in[:diagnostic_slice_size])
-                if diagnostic_slice_size is not None and diagnostic_slice_size > 0
-                else list(held_in)
-            )
+            resolved_diag_tasks = list(auto_diag)
         if resolved_holdout_tasks is None:
-            resolved_holdout_tasks = list(held_out)
+            resolved_holdout_tasks = list(auto_holdout)
 
     eff_diag_baselines = (
         list(diagnostic_baseline_trials)
@@ -2651,7 +2653,7 @@ def _run_campaign_two_speed_validation(
         )
     )
 
-    if require_efficiency and not eff_diag_baselines:
+    if require_efficiency and resolved_diag_tasks and not eff_diag_baselines:
         funnel_result = TwoSpeedFunnelResult(
             promoted=False,
             stopped_at_stage="diagnostic_slice",

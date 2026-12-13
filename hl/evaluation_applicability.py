@@ -280,12 +280,18 @@ def extract_condition_observation(source: Mapping[str, Any] | None) -> dict[str,
             extra_model_scopes=worker_scopes[1:],
         )
         # Also detect an explicit contradiction between trial.model_used and
-        # metadata.model_config.model when both are recorded.
-        if not worker_conflict and fallback_model and worker_dict and worker_dict.get("model"):
+        # metadata.model_config (complete OR partial) when both are recorded.
+        worker_ref = worker_dict if worker_dict is not None else worker_partial
+        if (
+            not worker_conflict
+            and fallback_model
+            and isinstance(worker_ref, Mapping)
+            and (worker_ref.get("model") or worker_ref.get("provider"))
+        ):
             from bench._harbor_issue9_base import HarborRunner
 
-            cfg_p = str(worker_dict.get("provider") or "")
-            cfg_m = str(worker_dict.get("model") or "")
+            cfg_p = str(worker_ref.get("provider") or "")
+            cfg_m = str(worker_ref.get("model") or "")
             eff_cfg_p, norm_cfg_m = HarborRunner._canonical_model_pair(cfg_p, cfg_m)
             eff_obs_p, norm_obs_m = HarborRunner._canonical_model_pair("", fallback_model)
             openrouter_split = (
@@ -338,21 +344,60 @@ def extract_condition_observation(source: Mapping[str, Any] | None) -> dict[str,
     }
 
 
+def _model_strings_conflict(first: str, second: str) -> bool:
+    a = str(first or "").strip()
+    b = str(second or "").strip()
+    if not a or not b:
+        return False
+    if a.lower() == "multiple" or b.lower() == "multiple":
+        return True
+    from bench._harbor_issue9_base import HarborRunner
+
+    pa, ma = HarborRunner._canonical_model_pair("", a)
+    pb, mb = HarborRunner._canonical_model_pair("", b)
+    if ma and mb and ma != mb:
+        return True
+    if pa and pb and not HarborRunner._providers_compatible(pa, pb):
+        return True
+    return False
+
+
+def _merge_compatible_model_strings(first: str, second: str) -> str:
+    a = str(first or "").strip()
+    b = str(second or "").strip()
+    if not a:
+        return b
+    if not b:
+        return a
+    from bench._harbor_issue9_base import HarborRunner
+
+    pa, _ = HarborRunner._canonical_model_pair("", a)
+    pb, _ = HarborRunner._canonical_model_pair("", b)
+    if not pa and pb:
+        return b
+    return a
+
+
 def extract_trial_observation(trial: Any) -> dict[str, Any]:
     """Extract condition observation from a TrialResult or trial summary dict."""
     if isinstance(trial, Mapping):
         metadata = trial.get("metadata") if isinstance(trial.get("metadata"), Mapping) else {}
         combined = {**dict(metadata), **dict(trial)}
-        if not str(combined.get("model_used") or "").strip():
-            meta_model = str(metadata.get("model_used") or "").strip()
-            if meta_model:
-                combined["model_used"] = meta_model
+        top_model = str(trial.get("model_used") or "").strip()
+        meta_model = str(metadata.get("model_used") or "").strip()
+        if top_model and meta_model and _model_strings_conflict(top_model, meta_model):
+            combined["model_identity_conflict"] = True
+        elif top_model or meta_model:
+            combined["model_used"] = _merge_compatible_model_strings(top_model, meta_model)
         return extract_condition_observation(combined)
     metadata = getattr(trial, "metadata", {}) or {}
     combined: dict[str, Any] = dict(metadata) if isinstance(metadata, Mapping) else {}
-    model_used = str(getattr(trial, "model_used", "") or "").strip()
-    if model_used and not str(combined.get("model_used") or "").strip():
-        combined["model_used"] = model_used
+    top_model = str(getattr(trial, "model_used", "") or "").strip()
+    meta_model = str(combined.get("model_used") or "").strip()
+    if top_model and meta_model and _model_strings_conflict(top_model, meta_model):
+        combined["model_identity_conflict"] = True
+    elif top_model or meta_model:
+        combined["model_used"] = _merge_compatible_model_strings(top_model, meta_model)
     return extract_condition_observation(combined)
 
 

@@ -884,6 +884,7 @@ def _check_promotion_comparability(
     candidate_trials: Sequence[Any],
     *,
     task_resolver: DatasetTaskResolver | None = None,
+    paired_trials: Sequence[tuple[str, Any, Any]] | None = None,
 ) -> list[str]:
     """Verify baseline vs candidate arms have no conflicting comparability dimensions.
 
@@ -971,27 +972,47 @@ def _check_promotion_comparability(
     # Verify per-task paired comparability (including one-sided missing
     # dimensions and worker parameter diffs) using canonical task IDs so
     # models or evaluation conditions swapped across tasks cannot pass.
-    def _canonical_tid(trial: Any) -> str:
-        if task_resolver is not None:
-            resolved = resolve_trial_task_identity(trial, task_resolver)
-            if resolved.status == "resolved" and resolved.canonical_id:
-                return resolved.canonical_id
-        return (
-            str(trial.get("task_id") or "")
-            if isinstance(trial, Mapping)
-            else str(getattr(trial, "task_id", "") or "")
-        ).strip()
-
     base_by_task: dict[str, list[dict[str, Any]]] = {}
     cand_by_task: dict[str, list[dict[str, Any]]] = {}
-    for trial, obs in zip(baseline_trials, base_obs):
-        tid = _canonical_tid(trial)
-        if tid:
-            base_by_task.setdefault(tid, []).append(obs)
-    for trial, obs in zip(candidate_trials, cand_obs):
-        tid = _canonical_tid(trial)
-        if tid:
-            cand_by_task.setdefault(tid, []).append(obs)
+    if paired_trials is not None:
+        base_obs_by_id = {id(t): obs for t, obs in zip(baseline_trials, base_obs)}
+        cand_obs_by_id = {id(t): obs for t, obs in zip(candidate_trials, cand_obs)}
+        for tid, bt, ct in paired_trials:
+            if not tid:
+                continue
+            b_ob = base_obs_by_id.get(id(bt))
+            if b_ob is None:
+                b_ob = extract_trial_observation(bt)
+            c_ob = cand_obs_by_id.get(id(ct))
+            if c_ob is None:
+                c_ob = extract_trial_observation(ct)
+            base_by_task.setdefault(tid, []).append(b_ob)
+            cand_by_task.setdefault(tid, []).append(c_ob)
+    else:
+        effective_task_resolver = (
+            task_resolver
+            if task_resolver is not None
+            else DatasetTaskResolver.from_dataset_path(None)
+        )
+
+        def _canonical_tid(trial: Any) -> str:
+            resolved = resolve_trial_task_identity(trial, effective_task_resolver)
+            if resolved.status == "resolved" and resolved.canonical_id:
+                return resolved.canonical_id
+            return (
+                str(trial.get("task_id") or "")
+                if isinstance(trial, Mapping)
+                else str(getattr(trial, "task_id", "") or "")
+            ).strip()
+
+        for trial, obs in zip(baseline_trials, base_obs):
+            tid = _canonical_tid(trial)
+            if tid:
+                base_by_task.setdefault(tid, []).append(obs)
+        for trial, obs in zip(candidate_trials, cand_obs):
+            tid = _canonical_tid(trial)
+            if tid:
+                cand_by_task.setdefault(tid, []).append(obs)
     for tid in sorted(set(base_by_task) & set(cand_by_task)):
         tb_merged = merge_condition_observations(base_by_task[tid])
         tc_merged = merge_condition_observations(cand_by_task[tid])
@@ -1091,13 +1112,16 @@ def evaluate_candidate_promotion(
             reasons=pair_reasons or ["no_scheduled_paired_tasks"],
         )
 
-    effective_resolver = task_resolver or (
-        DatasetTaskResolver.from_dataset_path(dataset_path) if dataset_path else None
+    effective_resolver = (
+        task_resolver
+        if task_resolver is not None
+        else DatasetTaskResolver.from_dataset_path(dataset_path)
     )
     comparability_reasons = _check_promotion_comparability(
         base_sched,
         cand_sched,
         task_resolver=effective_resolver,
+        paired_trials=paired,
     )
     if comparability_reasons:
         return CandidatePromotionDecision(

@@ -288,18 +288,30 @@ class HarborRunner(_base.HarborRunner):
             agent_config=agent_config,
         )
         dup_conflicts = list(duplicate_conflicts or [])
+        invalid_reward_reasons = [
+            str(attempt.metadata.get("invalid_verifier_reward_reason") or "").strip()
+            for attempt in attempts
+            if attempt.metadata.get("invalid_verifier_reward")
+        ]
+        any_invalid_reward = any(
+            bool(attempt.metadata.get("invalid_verifier_reward"))
+            for attempt in attempts
+        )
 
-        if model_identity_conflict or dup_conflicts:
+        if any_invalid_reward or model_identity_conflict or dup_conflicts:
             aggregate_verified = False
             aggregate_status = _base.TrialStatus.ERROR
         elif incomplete_reasons:
             aggregate_verified = False
+            base_status = self._aggregate_status(attempts, False)
             aggregate_status = (
                 _base.TrialStatus.RUNNING
                 if any(
                     r.startswith(("job_has_running_trials", "job_has_pending_trials"))
                     for r in incomplete_reasons
                 )
+                else _base.TrialStatus.ERROR
+                if base_status == _base.TrialStatus.ERROR
                 else _base.TrialStatus.UNVERIFIED
             )
         else:
@@ -467,6 +479,10 @@ class HarborRunner(_base.HarborRunner):
             "duplicate_attempt_conflicts": dup_conflicts,
             "job_incomplete": bool(incomplete_reasons),
             "job_incomplete_reasons": incomplete_reasons,
+            "invalid_verifier_reward": any_invalid_reward,
+            "invalid_verifier_reward_reason": "; ".join(
+                reason for reason in invalid_reward_reasons if reason
+            ),
             "task_metadata": self._task_metadata(raw_attempts[0]),
             "harbor_trial_result_count": total_result_count,
             "job_result_status_counts": status_counts,
