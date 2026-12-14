@@ -2167,7 +2167,7 @@ def test_run_campaign_terminate_process_tree_waits_after_sigkill_and_closes_stre
 
         def fast_timeout_first_wait(timeout=None):
             wait_timeouts.append(timeout)
-            if len(wait_timeouts) == 1 and timeout == 10:
+            if len(wait_timeouts) == 1 and timeout == 20:
                 raise subprocess.TimeoutExpired(proc.args, timeout)
             return orig_wait(timeout=timeout)
 
@@ -2177,7 +2177,7 @@ def test_run_campaign_terminate_process_tree_waits_after_sigkill_and_closes_stre
         elapsed = time.monotonic() - started
 
         assert elapsed < 5.0
-        assert wait_timeouts == [10, 5]
+        assert wait_timeouts == [20, 5]
         assert proc.poll() == -signal.SIGKILL
         assert proc.stdout.closed is True
         assert proc.stderr.closed is True
@@ -2355,4 +2355,227 @@ def test_run_hl_sh_does_not_hoist_harbor_dir_when_resolved_from_path(tmp_path):
     entries_venv = info_venv["path_entries"]
     assert info_venv["which_harbor"] == str(venv_harbor)
     assert entries_venv.index(str(venv_bin)) < entries_venv.index(str(override_bin))
+
+
+def test_cli_rejects_negative_and_non_finite_min_free_disk_gb_while_allowing_zero(tmp_path):
+    """Finding #39-2: negative and non-finite --min-free-disk-gb must fail CLI validation while 0 stays disabled."""
+    models_path = tmp_path / "models.yaml"
+    _write_minimal_models_yaml(models_path)
+    env_path = tmp_path / ".env"
+    env_path.write_text("TEST_API_KEY=\n")
+    dataset_dir = _write_task_catalog(tmp_path, count=2)
+
+    base_cmd = [
+        sys.executable,
+        "scripts/run_campaign.py",
+        "--path",
+        str(dataset_dir),
+        "--task",
+        "task-01",
+        "--dry-run",
+        "--models-config",
+        str(models_path),
+        "--env-file",
+        str(env_path),
+        "--memory-path",
+        str(tmp_path / "trials"),
+    ]
+
+    for bad_value in ("-5", "-0.1", "nan", "inf", "-inf"):
+        completed = subprocess.run(
+            [*base_cmd, "--min-free-disk-gb", bad_value],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 2, (
+            f"expected exit 2 for --min-free-disk-gb {bad_value}, got rc={completed.returncode}, "
+            f"out={completed.stdout!r}, err={completed.stderr!r}"
+        )
+        assert "--min-free-disk-gb" in completed.stderr
+
+    # Zero stays valid and explicitly disables the disk guardrail
+    zero_ok = subprocess.run(
+        [*base_cmd, "--min-free-disk-gb", "0"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert zero_ok.returncode == 0, f"stderr={zero_ok.stderr!r}"
+    payload = json.loads(zero_ok.stdout)
+    assert payload["min_free_disk_gb"] == 0.0
+
+    # Negative HL_MIN_FREE_DISK_GB forwarded through run_hl.sh is also rejected
+    hl_bad = _run_hl_dry_run(
+        tmp_path / "hl_neg",
+        [],
+        extra_env={"HL_MIN_FREE_DISK_GB": "-5"},
+    )
+    assert hl_bad.returncode == 2
+    assert "--min-free-disk-gb" in hl_bad.stderr
+
+
+def test_parent_terminate_process_tree_exceeds_harbor_budget_and_reaps_nested_grandchild(
+    monkeypatch, tmp_path
+):
+    """Finding #39-1: parent SIGTERM grace exceeds HarborRunner SIGTERM+SIGKILL budget so nested grandchildren are reaped."""
+    import time
+
+    from bench.harbor import HarborRunner
+    from meta.codex_update import CodexUpdateEngine
+
+    class _DummyStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _DummyProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.args = ["dummy"]
+            self.stdout = _DummyStream()
+            self.stderr = _DummyStream()
+            self.waits: list[float | None] = []
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            if len(self.waits) == 1:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            return -signal.SIGKILL
+
+    recorded_signals: list[tuple[int, int]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "killpg", lambda pid, sig: recorded_signals.append((pid, sig)))
+
+        harbor_proc = _DummyProc(1001)
+        HarborRunner()._terminate_process_tree(harbor_proc)  # type: ignore[arg-type]
+
+        campaign_proc = _DummyProc(1002)
+        run_campaign._terminate_process_tree(campaign_proc)  # type: ignore[arg-type]
+
+        codex_proc = _DummyProc(1003)
+        CodexUpdateEngine._terminate_process_tree(codex_proc)  # type: ignore[arg-type]
+
+    assert len(harbor_proc.waits) == 2
+    assert all(isinstance(t, (int, float)) and t > 0 for t in harbor_proc.waits)
+    harbor_total_budget = sum(harbor_proc.waits)
+
+    assert campaign_proc.waits == [20, 5]
+    assert codex_proc.waits == [20, 5]
+    assert campaign_proc.waits[0] > harbor_total_budget
+    assert codex_proc.waits[0] > harbor_total_budget
+    assert campaign_proc.stdout.closed is True
+    assert campaign_proc.stderr.closed is True
+    assert codex_proc.stdout.closed is True
+    assert codex_proc.stderr.closed is True
+    assert recorded_signals == [
+        (1001, signal.SIGTERM),
+        (1001, signal.SIGKILL),
+        (1002, signal.SIGTERM),
+        (1002, signal.SIGKILL),
+        (1003, signal.SIGTERM),
+        (1003, signal.SIGKILL),
+    ]
+
+    # Live nested process-tree test for both parent terminators:
+    # Child (own session, modeling regression_check.py) spawns a SIGTERM-ignoring grandchild
+    # in a separate session (modeling HarborRunner -> harbor), waits briefly on SIGTERM before
+    # escalating to SIGKILL on the grandchild's process group, then exits 128 + SIGTERM.
+    grandchild_code = (
+        "import os, pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getpgrp()}\\n'); "
+        "time.sleep(60)"
+    )
+    child_code = (
+        "import os, signal, subprocess, sys\n"
+        "class _TermInterrupt(BaseException):\n"
+        "    def __init__(self, signum):\n"
+        "        self.signum = signum\n"
+        "gc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', sys.argv[2], sys.argv[1]],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        "def _on_term(signum, frame):\n"
+        "    raise _TermInterrupt(signum)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "print('child_ready', flush=True)\n"
+        "try:\n"
+        "    gc.wait()\n"
+        "except _TermInterrupt as exc:\n"
+        "    try:\n"
+        "        os.killpg(gc.pid, signal.SIGTERM)\n"
+        "        gc.wait(timeout=0.5)\n"
+        "    except (ProcessLookupError, subprocess.TimeoutExpired):\n"
+        "        try:\n"
+        "            os.killpg(gc.pid, signal.SIGKILL)\n"
+        "        except ProcessLookupError:\n"
+        "            pass\n"
+        "        try:\n"
+        "            gc.wait(timeout=5)\n"
+        "        except subprocess.TimeoutExpired:\n"
+        "            pass\n"
+        "    sys.exit(128 + exc.signum)\n"
+    )
+
+    for label, terminator in (
+        ("run_campaign", run_campaign._terminate_process_tree),
+        ("codex_update", CodexUpdateEngine._terminate_process_tree),
+    ):
+        gc_pid_file = tmp_path / f"{label}_grandchild.pid"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(gc_pid_file), grandchild_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        gc_pid: int | None = None
+        gc_pgid: int | None = None
+        try:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            assert proc.stdout.readline().strip() == "child_ready"
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not gc_pid_file.exists():
+                time.sleep(0.05)
+            assert gc_pid_file.exists(), f"{label}: grandchild did not start"
+            gc_pid, gc_pgid = map(int, gc_pid_file.read_text().split())
+            assert gc_pgid != proc.pid
+
+            started = time.monotonic()
+            terminator(proc)
+            elapsed = time.monotonic() - started
+
+            assert proc.returncode == 128 + signal.SIGTERM, (
+                f"{label}: expected clean child exit {128 + signal.SIGTERM}, got {proc.returncode}"
+            )
+            assert elapsed < 5.0, f"{label}: took unexpectedly long ({elapsed:.2f}s)"
+            assert proc.stdout.closed is True
+            assert proc.stderr.closed is True
+            _wait_pid_dead(proc.pid)
+            _wait_pid_dead(gc_pid)
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            if gc_pgid is not None:
+                try:
+                    os.killpg(gc_pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
 

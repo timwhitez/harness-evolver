@@ -630,8 +630,8 @@ def main() -> int:
 
     trials_config = _load_trials_config(Path(args.trials_config))
     _apply_execution_defaults(args, parser)
-    if not math.isfinite(args.min_free_disk_gb):
-        parser.error("--min-free-disk-gb must be a finite number")
+    if not math.isfinite(args.min_free_disk_gb) or args.min_free_disk_gb < 0:
+        parser.error("--min-free-disk-gb must be a finite number >= 0 (use 0 to disable)")
     requested_duration_seconds = _parse_duration_seconds(args.duration, parser)
     iteration_limit = _iteration_limit(
         args,
@@ -5552,7 +5552,7 @@ def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
         if os.name != "nt":
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=10)
+                process.wait(timeout=20)
                 return
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 pass

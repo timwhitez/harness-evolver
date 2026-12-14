@@ -1479,7 +1479,8 @@ def test_agent_loop_sources_have_no_time_round_attempt_or_cap_stop_paths():
             assert snippet not in source, f"{scope} must not use {snippet!r}"
 
     assert "process.wait(timeout=10)" in sources["harbor"]
-    assert "process.wait(timeout=10)" in sources["master"]
+    assert "process.wait(timeout=20)" in sources["master"]
+    assert "process.wait(timeout=20)" in sources["codex_update_sub_agent"]
     assert "process.wait(timeout=10)" not in sources["hl_loop"]
 
     contract = _loop_limit_contract(iteration_limit=999)

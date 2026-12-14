@@ -1169,7 +1169,7 @@ class CodexUpdateEngine(UpdateEngine):
             if os.name != "nt":
                 try:
                     os.killpg(process.pid, signal.SIGTERM)
-                    process.wait(timeout=10)
+                    process.wait(timeout=20)
                     return
                 except (ProcessLookupError, subprocess.TimeoutExpired):
                     pass
