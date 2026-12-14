@@ -603,7 +603,7 @@ trap 'forward_signal TERM 15' TERM
 # preserves default SIGINT disposition and process-group signals (Ctrl-C /
 # kill -TERM -pgid) are delivered to run_hl.sh once and forwarded cleanly once.
 set -m
-"${CMD[@]}" >&3 2>&3 3>&- &
+"${CMD[@]}" </dev/null >&3 2>&3 3>&- &
 CHILD_PID=$!
 RUN_STARTED=1
 set +m

@@ -448,65 +448,97 @@ class CodexUpdateEngine(UpdateEngine):
             self._last_run = result
             return result
 
-        completed = self._run_subprocess_with_cleanup(
-            command,
-            cwd=self.repo_root,
-            env=self._subprocess_env(),
-        )
-        events_path.write_text(completed.stdout)
-        if completed.stderr:
-            (run_dir / "codex_stderr.txt").write_text(completed.stderr)
-
-        review, diff_text = self._review_isolated_delta(reviewer, baseline_snapshot)
-        diff_path.write_text(diff_text)
-        final_report = self._load_final_report(final_path)
-        dynamic_ladder = validation_ladder_for_changed_files(
-            review.changed_files,
-            repo_root=self.repo_root,
-        )
-        effective_validation_commands = merge_validation_commands(
-            required_validation_commands or [],
-            dynamic_ladder,
-        )
-        # Dirty-baseline files that Codex did not actually modify are excluded
-        # from the isolated delta; exempt them from report over/under-report
-        # gates so an unrelated local edit cannot roll back a valid patch (T3).
-        ignored_baseline_files = [
-            path
-            for path in baseline_changed_files
-            if path not in set(review.changed_files)
-        ]
-        review = self._apply_report_gates(
-            review,
-            exit_code=completed.returncode,
-            final_report=final_report,
-            required_validation_commands=required_validation_commands or [],
-            exec_output_text=completed.stdout + "\n" + completed.stderr,
-            external_research_recommended=(
-                packet.external_research_policy.get("status") == "recommended"
-            ),
-            external_research_policy=packet.external_research_policy,
-            host_validation_commands=effective_validation_commands,
-            rejected_update_buffer=packet.rejected_update_buffer,
-            runner_pivot_policy=packet.runner_pivot_policy,
-            change_evaluation_digest=packet.change_evaluation_digest,
-            prior_update_lesson_entries=packet.prior_update_lesson_entries,
-            failure_pattern_digest=packet.failure_pattern_digest,
-            mission_debug=packet.mission_debug,
-            ignore_files=ignored_baseline_files,
-        )
-        validation_results_path: Path | None = None
-        if review.accepted and review.changed_files:
-            review, validation_results_path = self._run_host_validation_gate(
-                review,
-                commands=effective_validation_commands,
-                run_dir=run_dir,
-            )
+        review: PatchReviewResult | None = None
+        diff_written = False
         rollback_attempted = False
         rolled_back = False
-        if review.changed_files and not review.accepted:
-            rollback_attempted = True
-            review, rolled_back = self._rollback_rejected_delta(review, diff_path)
+        validation_results_path: Path | None = None
+        try:
+            completed = self._run_subprocess_with_cleanup(
+                command,
+                cwd=self.repo_root,
+                env=self._subprocess_env(),
+            )
+            events_path.write_text(completed.stdout)
+            if completed.stderr:
+                (run_dir / "codex_stderr.txt").write_text(completed.stderr)
+
+            review, diff_text = self._review_isolated_delta(reviewer, baseline_snapshot)
+            diff_path.write_text(diff_text)
+            diff_written = True
+            final_report = self._load_final_report(final_path)
+            dynamic_ladder = validation_ladder_for_changed_files(
+                review.changed_files,
+                repo_root=self.repo_root,
+            )
+            effective_validation_commands = merge_validation_commands(
+                required_validation_commands or [],
+                dynamic_ladder,
+            )
+            # Dirty-baseline files that Codex did not actually modify are excluded
+            # from the isolated delta; exempt them from report over/under-report
+            # gates so an unrelated local edit cannot roll back a valid patch (T3).
+            ignored_baseline_files = [
+                path
+                for path in baseline_changed_files
+                if path not in set(review.changed_files)
+            ]
+            review = self._apply_report_gates(
+                review,
+                exit_code=completed.returncode,
+                final_report=final_report,
+                required_validation_commands=required_validation_commands or [],
+                exec_output_text=completed.stdout + "\n" + completed.stderr,
+                external_research_recommended=(
+                    packet.external_research_policy.get("status") == "recommended"
+                ),
+                external_research_policy=packet.external_research_policy,
+                host_validation_commands=effective_validation_commands,
+                rejected_update_buffer=packet.rejected_update_buffer,
+                runner_pivot_policy=packet.runner_pivot_policy,
+                change_evaluation_digest=packet.change_evaluation_digest,
+                prior_update_lesson_entries=packet.prior_update_lesson_entries,
+                failure_pattern_digest=packet.failure_pattern_digest,
+                mission_debug=packet.mission_debug,
+                ignore_files=ignored_baseline_files,
+            )
+            if review.accepted and review.changed_files:
+                review, validation_results_path = self._run_host_validation_gate(
+                    review,
+                    commands=effective_validation_commands,
+                    run_dir=run_dir,
+                )
+            if review.changed_files and not review.accepted:
+                rollback_attempted = True
+                review, rolled_back = self._rollback_rejected_delta(review, diff_path)
+        except BaseException:
+            if not rollback_attempted:
+                try:
+                    if review is not None and diff_written:
+                        if review.changed_files:
+                            _, did_rollback = self._rollback_rejected_delta(review, diff_path)
+                            if not did_rollback:
+                                self._restore_delta_files(review.changed_files, baseline_snapshot)
+                    else:
+                        interrupted_review, interrupted_diff = self._review_isolated_delta(
+                            reviewer,
+                            baseline_snapshot,
+                        )
+                        if interrupted_diff:
+                            diff_path.write_text(interrupted_diff)
+                        if interrupted_review.changed_files:
+                            _, did_rollback = self._rollback_rejected_delta(
+                                interrupted_review,
+                                diff_path,
+                            )
+                            if not did_rollback:
+                                self._restore_delta_files(
+                                    interrupted_review.changed_files,
+                                    baseline_snapshot,
+                                )
+                except Exception:
+                    pass
+            raise
         record_path, summary_path = self._write_update_records(
             run_dir=run_dir,
             packet=packet,
@@ -1110,6 +1142,7 @@ class CodexUpdateEngine(UpdateEngine):
             command,
             cwd=cwd,
             shell=shell,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

@@ -16,6 +16,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -203,6 +204,10 @@ class HarborCommand:
         return " ".join(shlex.quote(part) for part in self.argv)
 
 
+class HarborCancelledError(Exception):
+    """Raised when an active Harbor subprocess is cancelled externally."""
+
+
 @dataclass
 class HarborRunner:
     """Runs TerminalBench tasks via the installed Harbor CLI."""
@@ -225,6 +230,30 @@ class HarborRunner:
     default_network_hardened_environment: bool = True
 
     _running_tasks: dict[str, subprocess.Popen] = field(default_factory=dict)
+    _active_processes_lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _active_processes: set[subprocess.Popen[str]] = field(
+        default_factory=set,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _cancelled_processes: set[int] = field(
+        default_factory=set,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _cancel_requested: bool = field(
+        default=False,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def build_command(
         self,
@@ -436,6 +465,8 @@ class HarborRunner:
 
         attempt_index = 0
         while True:
+            if self._cancel_requested:
+                raise HarborCancelledError("Harbor task execution cancelled")
             # Infrastructure retries are an evidence-recovery loop, not an
             # attempt-count loop. ``infra_retries`` is retained only as an audit
             # reference so repeated registry/network startup failures do not
@@ -682,6 +713,8 @@ class HarborRunner:
                     "partial_harbor_artifacts": False,
                 },
             )
+        except HarborCancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001 - preserve unknown runner failures as TrialResult.ERROR
             return TrialResult(
                 trial_id=command.job_name,
@@ -709,15 +742,40 @@ class HarborRunner:
         time-based loop stop condition.
         """
         _ = timeout_audit
+        with self._active_processes_lock:
+            if self._cancel_requested:
+                raise HarborCancelledError("Harbor command cancelled before launch")
         process = subprocess.Popen(
             argv,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=(os.name != "nt"),
         )
+        should_terminate = False
+        with self._active_processes_lock:
+            if self._cancel_requested:
+                should_terminate = True
+                self._cancelled_processes.add(id(process))
+            else:
+                self._active_processes.add(process)
+        if should_terminate:
+            try:
+                self._terminate_process_tree(process)
+                self._close_process_streams(process)
+            finally:
+                with self._active_processes_lock:
+                    self._cancelled_processes.discard(id(process))
+            raise HarborCancelledError("Harbor command cancelled during launch")
         try:
             stdout, stderr = process.communicate()
+            with self._active_processes_lock:
+                was_cancelled = id(process) in self._cancelled_processes
+            if was_cancelled:
+                raise HarborCancelledError(
+                    "Harbor command terminated by external cancellation"
+                )
             return subprocess.CompletedProcess(
                 argv,
                 process.returncode,
@@ -733,21 +791,67 @@ class HarborRunner:
                 output=stdout or exc.output,
                 stderr=stderr or exc.stderr,
             ) from exc
+        except HarborCancelledError:
+            raise
         except BaseException:
             self._terminate_process_tree(process)
-            for stream in (
-                getattr(process, "stdout", None),
-                getattr(process, "stderr", None),
-            ):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            self._close_process_streams(process)
             raise
+        finally:
+            with self._active_processes_lock:
+                self._active_processes.discard(process)
+                self._cancelled_processes.discard(id(process))
+
+    @staticmethod
+    def _close_process_streams(process: subprocess.Popen[str]) -> None:
+        for stream in (
+            getattr(process, "stdout", None),
+            getattr(process, "stderr", None),
+        ):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def terminate_active_processes(self, *, cancel: bool = True) -> int:
+        """Terminate all currently active Harbor subprocess trees safely across threads."""
+        with self._active_processes_lock:
+            if cancel:
+                self._cancel_requested = True
+            active = [
+                proc
+                for proc in self._active_processes
+                if getattr(proc, "poll", lambda: None)() is None
+            ]
+            self._cancelled_processes.update(id(proc) for proc in active)
+        if not active:
+            return 0
+        if len(active) == 1:
+            self._terminate_process_tree(active[0])
+            return 1
+        threads = [
+            threading.Thread(
+                target=self._terminate_process_tree,
+                args=(proc,),
+                daemon=True,
+            )
+            for proc in active
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return len(active)
+
+    def reset_cancellation(self) -> None:
+        """Clear a prior cancellation latch after concurrent workers have drained."""
+        with self._active_processes_lock:
+            self._cancel_requested = False
 
     def _terminate_process_tree(self, process: subprocess.Popen[str]) -> None:
-        if process.poll() is not None:
+        poll = getattr(process, "poll", None)
+        if callable(poll) and poll() is not None:
             return
         if os.name != "nt":
             try:

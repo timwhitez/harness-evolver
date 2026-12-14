@@ -1673,7 +1673,11 @@ def main() -> int:
     except _CampaignSignalInterrupt as exc:
         interrupted_signal = (exc.signum, exc.sig_name)
         stopped_reason = f"external cancellation (signal {exc.sig_name})"
+        runner.terminate_active_processes()
         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+    except BaseException:
+        runner.terminate_active_processes()
+        raise
     finally:
         for sig, prev_handler in list(previous_signal_handlers.items()):
             signal.signal(sig, prev_handler)
@@ -1781,6 +1785,17 @@ class HarborLoopRunner:
             timeout_audit=self.timeout_audit,
             jobs_dir=self.jobs_dir,
         )
+
+    def terminate_active_processes(self) -> int:
+        terminator = getattr(self.harbor, "terminate_active_processes", None)
+        if callable(terminator):
+            return int(terminator() or 0)
+        return 0
+
+    def reset_cancellation(self) -> None:
+        reset = getattr(self.harbor, "reset_cancellation", None)
+        if callable(reset):
+            reset()
 
 
 def _new_campaign_state(campaign_id: str, tasks: list[str]) -> dict[str, Any]:
@@ -5500,6 +5515,7 @@ def _codex_host_validation_commands(regression_plan: dict[str, Any]) -> list[str
 def _run_regression(argv: list[str]) -> RegressionRunResult:
     process = subprocess.Popen(
         argv,
+        stdin=subprocess.DEVNULL,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

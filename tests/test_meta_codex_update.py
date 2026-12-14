@@ -15767,4 +15767,153 @@ def test_same_record_worker_conflict_counterexample_in_packet_builder(tmp_path):
     }.issubset(clean_rule_ids)
 
 
+def test_codex_update_rolls_back_unvalidated_edits_on_base_exception_in_host_validation(
+    tmp_path, monkeypatch
+):
+    """Deploy review #25 risk: BaseException during host validation must roll back Codex edits."""
+    import os
+    import time
+
+    import pytest
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _init_repo(repo_dir)
+    # Pre-existing dirty baseline edit that must stay intact after Codex delta rollback
+    (repo_dir / "harness" / "tool.py").write_text("dirty-baseline\n")
+
+    pid_file = tmp_path / "validation_child.pid"
+    validation_script = tmp_path / "validation_slow.py"
+    validation_script.write_text(
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"Path({str(pid_file)!r}).write_text(f'{{os.getpid()}} {{gc.pid}}')\n"
+        "time.sleep(60)\n"
+    )
+    validation_command = f"{sys.executable} {validation_script}"
+
+    fake_codex = tmp_path / "fake_codex.py"
+    fake_codex.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "final_path = pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1])\n"
+        "pathlib.Path('bench/agent.py').write_text('UNVALIDATED_CODEX_EDIT = True\\n')\n"
+        "final_path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "final_path.write_text(json.dumps({\n"
+        "  'status': 'edited',\n"
+        "  'summary': 'fake codex edit interrupted during host validation',\n"
+        "  'changed_files': ['bench/agent.py'],\n"
+        f"  'validation_commands': [{validation_command!r}],\n"
+        "  'component_type': 'adapter',\n"
+        + contract_report_script_lines()
+        + "}))\n"
+    )
+    fake_codex.chmod(0o755)
+
+    orig_communicate = subprocess.Popen.communicate
+
+    def interrupt_on_validation_communicate(self, *args, **kwargs):
+        if str(validation_script) in str(getattr(self, "args", "")):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not pid_file.exists():
+                time.sleep(0.02)
+            raise KeyboardInterrupt("simulated SIGTERM during host validation")
+        return orig_communicate(self, *args, **kwargs)
+
+    engine = CodexUpdateEngine(
+        repo_root=repo_dir,
+        codex_bin=str(fake_codex),
+        events_dir=tmp_path / "diffs",
+        allow_dirty_baseline=True,
+    )
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt_on_validation_communicate)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            engine.run_update(
+                failures=[failed_trial()],
+                current_harness={"version": "x"},
+                required_validation_commands=[validation_command],
+            )
+    finally:
+        monkeypatch.setattr(subprocess.Popen, "communicate", orig_communicate)
+
+    # Validation subprocess tree must be terminated (no orphans)
+    assert pid_file.exists()
+    parent_pid, grandchild_pid = map(int, pid_file.read_text().split())
+    for pid in (parent_pid, grandchild_pid):
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    # Unvalidated Codex edit must be rolled back, while pre-existing dirty baseline remains intact
+    assert (repo_dir / "bench" / "agent.py").read_text() == "original\n"
+    assert (repo_dir / "harness" / "tool.py").read_text() == "dirty-baseline\n"
+
+
+def test_codex_update_rolls_back_partial_edits_on_base_exception_during_codex_exec(
+    tmp_path, monkeypatch
+):
+    """BaseException interrupting codex exec after partial edits must also roll back cleanly."""
+    import time
+
+    import pytest
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _init_repo(repo_dir)
+    (repo_dir / "harness" / "tool.py").write_text("dirty-baseline\n")
+    edited_marker = tmp_path / "codex_edited.marker"
+
+    fake_codex = tmp_path / "fake_codex_partial.py"
+    fake_codex.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, time\n"
+        "pathlib.Path('bench/agent.py').write_text('PARTIAL_UNVALIDATED_EDIT = True\\n')\n"
+        "pathlib.Path('harness/unvalidated_new.py').write_text('NEW_FILE = True\\n')\n"
+        f"pathlib.Path({str(edited_marker)!r}).write_text('edited')\n"
+        "time.sleep(60)\n"
+    )
+    fake_codex.chmod(0o755)
+
+    orig_communicate = subprocess.Popen.communicate
+
+    def interrupt_codex_communicate(self, *args, **kwargs):
+        if str(fake_codex) in str(getattr(self, "args", "")):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not edited_marker.exists():
+                time.sleep(0.02)
+            raise KeyboardInterrupt("simulated SIGTERM during codex exec")
+        return orig_communicate(self, *args, **kwargs)
+
+    engine = CodexUpdateEngine(
+        repo_root=repo_dir,
+        codex_bin=str(fake_codex),
+        events_dir=tmp_path / "diffs",
+        allow_dirty_baseline=True,
+    )
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt_codex_communicate)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            engine.run_update(
+                failures=[failed_trial()],
+                current_harness={"version": "x"},
+                required_validation_commands=["pytest tests/ -v"],
+            )
+    finally:
+        monkeypatch.setattr(subprocess.Popen, "communicate", orig_communicate)
+
+    assert edited_marker.exists()
+    assert (repo_dir / "bench" / "agent.py").read_text() == "original\n"
+    assert not (repo_dir / "harness" / "unvalidated_new.py").exists()
+    assert (repo_dir / "harness" / "tool.py").read_text() == "dirty-baseline\n"
+
+
+
 

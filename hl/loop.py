@@ -503,31 +503,70 @@ class HLLoop:
                 )
                 next_index += 1
 
-            for _ in range(max_workers):
-                submit_next()
-
-            while futures:
-                try:
-                    done, _pending = wait(futures, return_when=FIRST_COMPLETED)
-                except BaseException:
-                    # Preserve completed task evidence before propagating the
-                    # interrupt/error. ThreadPoolExecutor still lets already
-                    # running Harbor jobs finish during shutdown; without this
-                    # drain their result files exist but campaign state does not
-                    # know about them, making resume skip nothing.
-                    drain_all_futures(futures)
-                    raise
-                for future in done:
-                    index, task_id = futures.pop(future)
-                    record_done_future(future, index, task_id)
-
-                while (
-                    next_index < len(run_specs)
-                    and len(futures) < max_workers
-                ):
+            try:
+                for _ in range(max_workers):
                     submit_next()
 
+                while futures:
+                    done, _pending = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        index, task_id = futures.pop(future)
+                        record_done_future(future, index, task_id)
+
+                    while (
+                        next_index < len(run_specs)
+                        and len(futures) < max_workers
+                    ):
+                        submit_next()
+            except BaseException:
+                # Terminate active worker-thread Harbor subprocess trees BEFORE
+                # draining futures so SIGTERM/SIGINT interrupts shut down
+                # immediately without blocking or orphaning process groups,
+                # while still preserving any already-finished task evidence.
+                self._terminate_runner_processes(agent_runner)
+                try:
+                    drain_all_futures(futures)
+                finally:
+                    self._reset_runner_cancellation(agent_runner)
+                raise
+
         return [trial for trial in ordered if trial is not None]
+
+    def _terminate_runner_processes(self, agent_runner: Any) -> None:
+        targets: list[Any] = []
+        runner_harbor = getattr(agent_runner, "harbor", None)
+        if callable(getattr(agent_runner, "terminate_active_processes", None)):
+            targets.append(agent_runner)
+        elif callable(getattr(runner_harbor, "terminate_active_processes", None)):
+            targets.append(runner_harbor)
+        own_harbor = getattr(self, "harbor", None)
+        if (
+            own_harbor is not None
+            and own_harbor is not agent_runner
+            and own_harbor is not runner_harbor
+            and callable(getattr(own_harbor, "terminate_active_processes", None))
+        ):
+            targets.append(own_harbor)
+        for target in targets:
+            target.terminate_active_processes()
+
+    def _reset_runner_cancellation(self, agent_runner: Any) -> None:
+        targets: list[Any] = []
+        runner_harbor = getattr(agent_runner, "harbor", None)
+        if callable(getattr(agent_runner, "reset_cancellation", None)):
+            targets.append(agent_runner)
+        elif callable(getattr(runner_harbor, "reset_cancellation", None)):
+            targets.append(runner_harbor)
+        own_harbor = getattr(self, "harbor", None)
+        if (
+            own_harbor is not None
+            and own_harbor is not agent_runner
+            and own_harbor is not runner_harbor
+            and callable(getattr(own_harbor, "reset_cancellation", None))
+        ):
+            targets.append(own_harbor)
+        for target in targets:
+            target.reset_cancellation()
 
     def _record_iteration_trial(
         self,

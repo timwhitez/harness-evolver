@@ -1505,3 +1505,471 @@ def test_task_catalog_ignores_hidden_directories_like_dot_git(tmp_path):
     assert catalog.list_task_ids() == ["task-01", "task-02"]
     assert ".git" not in catalog.tasks
     assert ".hidden-cache" not in catalog.tasks
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for deploy review round 2 findings (#25)
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_run_hl_repo(root: Path, run_campaign_code: str) -> tuple[Path, dict[str, str]]:
+    """Build an isolated fake repo root for end-to-end run_hl.sh execution tests."""
+    venv_bin = root / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "models.yaml").write_text("roles: {}\n")
+    (root / "terminal-bench-tasks" / "terminal-bench" / "task-01").mkdir(parents=True)
+    (root / ".env.local").write_text("TEST_API_KEY=dummy\n")
+    (root / "scripts").mkdir(parents=True)
+    for name in ("harbor", "docker", "codex"):
+        exe = venv_bin / name
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+    (root / "scripts" / "run_campaign.py").write_text(run_campaign_code)
+    (root / "scripts" / "docker_cleanup.py").write_text("import sys\nsys.exit(0)\n")
+
+    env = os.environ.copy()
+    env["HL_REPO_ROOT"] = str(root)
+    env["HL_PYTHON"] = sys.executable
+    env["PATH"] = f"{venv_bin}:/usr/local/bin:/usr/bin:/bin"
+    return root, env
+
+
+def _wait_pid_dead(pid: int, timeout: float = 5.0) -> None:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_run_hl_sh_does_not_hang_on_open_stdin_pipe(tmp_path):
+    """Finding #25-1: run_hl.sh must detach child stdin (</dev/null) so open stdin pipes never hang."""
+    fake_repo, env = _make_fake_run_hl_repo(
+        tmp_path / "repo_pipe",
+        (
+            "import json, sys\n"
+            "data = sys.stdin.read()\n"
+            "print(json.dumps({'stdin_eof': True, 'stdin_len': len(data)}), flush=True)\n"
+        ),
+    )
+
+    r_fd, w_fd = os.pipe()
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            [
+                str(REPO_ROOT / "run_hl.sh"),
+                "--no-codex-update",
+                "--campaign-id",
+                "open-pipe-test",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            stdin=r_fd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        os.close(r_fd)
+        r_fd = -1
+        # Keep w_fd intentionally open while run_hl.sh runs: without </dev/null
+        # the child's sys.stdin.read() would block forever waiting for EOF.
+        stdout, stderr = proc.communicate(timeout=10)
+        assert proc.returncode == 0, f"rc={proc.returncode}, out={stdout!r}, err={stderr!r}"
+        payload = json.loads(stdout)
+        assert payload == {"stdin_eof": True, "stdin_len": 0}
+        log_file = fake_repo / "trials" / "background_logs" / "open-pipe-test.log"
+        assert json.loads(log_file.read_text()) == payload
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+        if r_fd >= 0:
+            os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_run_hl_sh_does_not_freeze_with_sigttin_in_pty(tmp_path):
+    """Finding #25-1: run_hl.sh under set -m in a controlling PTY must not stop child with SIGTTIN."""
+    import pty
+    import select
+    import time
+
+    fake_repo, env = _make_fake_run_hl_repo(
+        tmp_path / "repo_pty",
+        (
+            "import json, sys\n"
+            "data = sys.stdin.read(1)\n"
+            "print(json.dumps({'stdin_eof': data == '', 'stdin_len': len(data)}), flush=True)\n"
+        ),
+    )
+
+    master_fd, slave_fd = pty.openpty()
+    proc: subprocess.Popen[bytes] | None = None
+    chunks: list[bytes] = []
+    try:
+        # Acquire slave_fd as the controlling terminal of a new session before
+        # exec'ing run_hl.sh so set -m places run_campaign.py in a background
+        # PGID while run_hl.sh stays in the foreground PGID of the PTY.
+        ctty_shim = (
+            "import fcntl, os, sys, termios; "
+            "os.setsid(); "
+            "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+            "os.execv(sys.argv[1], sys.argv[1:])"
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                ctty_shim,
+                str(REPO_ROOT / "run_hl.sh"),
+                "--no-codex-update",
+                "--campaign-id",
+                "pty-sigttin-test",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master_fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            if proc.poll() is not None:
+                # Drain any remaining PTY bytes after process exit.
+                while select.select([master_fd], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                break
+
+        assert proc.poll() is not None, (
+            "run_hl.sh hung in controlling PTY (likely SIGTTIN freeze); "
+            f"output={b''.join(chunks).decode(errors='replace')!r}"
+        )
+        assert proc.returncode == 0, b"".join(chunks).decode(errors="replace")
+        log_file = fake_repo / "trials" / "background_logs" / "pty-sigttin-test.log"
+        assert json.loads(log_file.read_text()) == {"stdin_eof": True, "stdin_len": 0}
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            proc.wait(timeout=5)
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+
+
+def test_codex_update_subprocess_passes_devnull_and_never_hangs_on_open_stdin_pipe(
+    tmp_path, monkeypatch
+):
+    """Finding #25-1: CodexUpdateEngine._run_subprocess_with_cleanup must pass stdin=DEVNULL."""
+    from meta.codex_update import CodexUpdateEngine
+
+    engine = CodexUpdateEngine(repo_root=tmp_path)
+    captured_kwargs: list[dict] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    completed = engine._run_subprocess_with_cleanup(
+        [sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"],
+        cwd=tmp_path,
+        env=os.environ.copy(),
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "0"
+    assert captured_kwargs and captured_kwargs[0].get("stdin") == subprocess.DEVNULL
+
+    # End-to-end probe with a live open stdin pipe whose write end stays open:
+    # without stdin=subprocess.DEVNULL inside _run_subprocess_with_cleanup,
+    # the inner child reading sys.stdin.read() would hang indefinitely.
+    r_fd, w_fd = os.pipe()
+    outer: subprocess.Popen[str] | None = None
+    try:
+        probe_code = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "from meta.codex_update import CodexUpdateEngine\n"
+            f"engine = CodexUpdateEngine(repo_root=Path({str(tmp_path)!r}))\n"
+            "res = engine._run_subprocess_with_cleanup(\n"
+            "    [sys.executable, '-c', 'import sys; print(repr(sys.stdin.read()))'],\n"
+            f"    cwd=Path({str(tmp_path)!r}),\n"
+            "    env=os.environ.copy(),\n"
+            ")\n"
+            "print(json.dumps({'rc': res.returncode, 'stdout': res.stdout.strip()}))\n"
+        )
+        outer = real_popen(
+            [sys.executable, "-c", probe_code],
+            cwd=REPO_ROOT,
+            stdin=r_fd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        os.close(r_fd)
+        r_fd = -1
+        stdout, stderr = outer.communicate(timeout=10)
+        assert outer.returncode == 0, f"rc={outer.returncode}, out={stdout!r}, err={stderr!r}"
+        assert json.loads(stdout) == {"rc": 0, "stdout": "''"}
+    finally:
+        if outer is not None and outer.poll() is None:
+            try:
+                os.killpg(outer.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            outer.wait(timeout=5)
+        if r_fd >= 0:
+            os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_hl_loop_concurrent_harbor_terminates_active_process_trees_on_base_exception(tmp_path):
+    """Finding #25-3: HLLoop with concurrency=2 terminates active Harbor trees before draining."""
+    import threading
+    import time
+
+    from bench.harbor import HarborRunner
+    from hl.loop import HLLoop
+    from hl.memory import FileSystemMemory
+    from scripts.run_campaign import HarborLoopRunner, _CampaignSignalInterrupt
+
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    dataset_dir = _write_task_catalog(tmp_path, count=3)
+
+    # Fake harbor CLI:
+    # - task-01 finishes immediately with a valid Harbor result.json (score=1.0)
+    # - task-02 & task-03 spawn a sleeping grandchild in the same session and sleep 60s
+    fake_harbor = tmp_path / "fake_harbor.py"
+    fake_harbor.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "task = argv[argv.index('--include-task-name') + 1]\n"
+        "job_name = argv[argv.index('--job-name') + 1]\n"
+        "jobs_dir = Path(argv[argv.index('--jobs-dir') + 1])\n"
+        f"pid_dir = Path({str(pid_dir)!r})\n"
+        "if task == 'task-01':\n"
+        "    trial_dir = jobs_dir / job_name / f'{task}__1'\n"
+        "    trial_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    (trial_dir / 'result.json').write_text(json.dumps({\n"
+        "        'task_name': task,\n"
+        "        'verifier_result': {'rewards': {'reward': 1.0}},\n"
+        "    }))\n"
+        "    sys.exit(0)\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "(pid_dir / f'{task}.pid').write_text(f'{os.getpid()} {gc.pid}')\n"
+        "time.sleep(60)\n"
+    )
+    fake_harbor.chmod(0o755)
+
+    harbor = HarborRunner(
+        harbor_bin=str(fake_harbor),
+        dataset_path=str(dataset_dir),
+        jobs_dir=tmp_path / "jobs",
+        output_dir=tmp_path / "trials" / "runs",
+        default_network_hardened_environment=False,
+    )
+    runner = HarborLoopRunner(
+        harbor=harbor,
+        agent_config={"agent": "hl-worker", "model": "test-model"},
+        timeout_audit=60,
+        jobs_dir=str(tmp_path / "jobs"),
+    )
+    loop = HLLoop(
+        memory=FileSystemMemory(base_path=str(tmp_path / "trials")),
+        goal_store=GoalStore(tmp_path / "goal.json"),
+    )
+
+    recorded: list[str] = []
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    signal_sent = threading.Event()
+
+    def _raise_campaign_interrupt(signum, _frame):
+        raise _CampaignSignalInterrupt(signum, signal.Signals(signum).name)
+
+    def _trigger_sigterm_once_both_active():
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if (pid_dir / "task-02.pid").exists() and (pid_dir / "task-03.pid").exists():
+                signal_sent.set()
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            time.sleep(0.05)
+
+    signal.signal(signal.SIGTERM, _raise_campaign_interrupt)
+    trigger_thread = threading.Thread(target=_trigger_sigterm_once_both_active, daemon=True)
+    trigger_thread.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(_CampaignSignalInterrupt):
+            loop.run_iteration(
+                tasks=["task-01", "task-02", "task-03"],
+                task_instructions={"task-01": "", "task-02": "", "task-03": ""},
+                task_contexts={
+                    "task-01": {"task_id": "task-01"},
+                    "task-02": {"task_id": "task-02"},
+                    "task-03": {"task_id": "task-03"},
+                },
+                agent_runner=runner,
+                task_concurrency=2,
+                on_trial_recorded=lambda **kwargs: recorded.append(kwargs["trial"].task_id),
+            )
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        trigger_thread.join(timeout=2)
+
+    elapsed = time.monotonic() - started
+    assert signal_sent.is_set(), "both concurrent Harbor tasks should have started"
+    assert elapsed < 10.0, f"interrupted -j 2 iteration took too long ({elapsed:.2f}s)"
+
+    # Already-completed task-01 is preserved; killed task-02 & task-03 are NOT falsely recorded.
+    assert recorded == ["task-01"]
+    assert len(harbor._active_processes) == 0
+
+    # Both concurrent Harbor children and their grandchildren must be dead (zero orphans).
+    for task_name in ("task-02", "task-03"):
+        parent_pid, grandchild_pid = map(int, (pid_dir / f"{task_name}.pid").read_text().split())
+        _wait_pid_dead(parent_pid)
+        _wait_pid_dead(grandchild_pid)
+
+
+def test_run_campaign_concurrent_j2_sigterm_terminates_harbor_trees_and_exits_143(tmp_path):
+    """Finding #25-3 end-to-end: run_campaign.py -j 2 cleanly terminates Harbor trees on SIGTERM."""
+    import time
+
+    models_path = tmp_path / "models.yaml"
+    _write_minimal_models_yaml(models_path)
+    env_path = tmp_path / ".env"
+    env_path.write_text("TEST_API_KEY=dummy-test-value\n")
+    dataset_dir = _write_task_catalog(tmp_path, count=2)
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_harbor = fake_bin / "harbor"
+    fake_harbor.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "task = argv[argv.index('--include-task-name') + 1]\n"
+        f"pid_dir = Path({str(pid_dir)!r})\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "(pid_dir / f'{task}.pid').write_text(f'{os.getpid()} {gc.pid}')\n"
+        "time.sleep(60)\n"
+    )
+    fake_harbor.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "scripts/run_campaign.py",
+            "--path",
+            str(dataset_dir),
+            "--tasks",
+            "task-01,task-02",
+            "--round-task-concurrency",
+            "2",
+            "--campaign-id",
+            "j2-sigterm-test",
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--memory-path",
+            str(tmp_path / "trials"),
+            "--jobs-dir",
+            str(tmp_path / "jobs"),
+            "--skip-network-preflight",
+            "--regression-lane",
+            "none",
+            "--min-free-disk-gb",
+            "0",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if (pid_dir / "task-01.pid").exists() and (pid_dir / "task-02.pid").exists():
+                break
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                pytest.fail(f"run_campaign.py exited early rc={proc.returncode}: out={out!r} err={err!r}")
+            time.sleep(0.05)
+        assert (pid_dir / "task-01.pid").exists() and (pid_dir / "task-02.pid").exists()
+
+        started_stop = time.monotonic()
+        os.kill(proc.pid, signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=15)
+        stop_elapsed = time.monotonic() - started_stop
+
+        assert proc.returncode == 128 + signal.SIGTERM, (
+            f"rc={proc.returncode}, out={stdout!r}, err={stderr!r}"
+        )
+        assert stop_elapsed < 10.0, f"SIGTERM shutdown blocked for {stop_elapsed:.2f}s"
+        report = json.loads(stdout)
+        assert report["stopped_reason"] == "external cancellation (signal SIGTERM)"
+
+        for task_name in ("task-01", "task-02"):
+            parent_pid, grandchild_pid = map(
+                int, (pid_dir / f"{task_name}.pid").read_text().split()
+            )
+            _wait_pid_dead(parent_pid)
+            _wait_pid_dead(grandchild_pid)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)

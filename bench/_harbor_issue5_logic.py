@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from bench import _harbor_issue5_base as _base
+from bench._harbor_issue9_base import HarborCancelledError
 
 for _name in dir(_base):
     if not _name.startswith("__"):
@@ -215,6 +216,8 @@ class HarborRunner(_base.HarborRunner):
                     "partial_harbor_artifacts": False,
                 },
             )
+        except HarborCancelledError:
+            raise
         except Exception as exc:
             return self._generic_runner_exception_trial(
                 command=command,
