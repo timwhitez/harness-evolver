@@ -85,6 +85,42 @@ class _CampaignSignalInterrupt(BaseException):
         super().__init__(f"external cancellation (signal {sig_name})")
 
 
+def _format_progress_task_list(tasks: Sequence[str], *, limit: int = 8) -> str:
+    items = [str(task) for task in tasks if str(task)]
+    if not items:
+        return "none"
+    if len(items) <= limit:
+        return ",".join(items)
+    head = ",".join(items[:limit])
+    return f"{head},...(+{len(items) - limit} more,total={len(items)})"
+
+
+def _emit_campaign_progress(message: str, *, enabled: bool = True) -> None:
+    """Emit a concise, flushed live progress line to stderr (never stdout)."""
+    if not enabled:
+        return
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[campaign] {timestamp} {message}", file=sys.stderr, flush=True)
+
+
+def _classify_codex_update_outcome(run: Any) -> str:
+    review = getattr(run, "review", None)
+    if bool(getattr(review, "accepted", False)):
+        return "accepted"
+    if bool(getattr(run, "rolled_back", False)):
+        return "rolled_back"
+    changed_files = [
+        str(path) for path in (getattr(review, "changed_files", []) or [])
+    ]
+    final_report = getattr(run, "final_report", {}) or {}
+    report_status = str(
+        final_report.get("status", "") if isinstance(final_report, dict) else ""
+    ).strip().lower()
+    if not changed_files and report_status == "noop":
+        return "noop"
+    return "rejected"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -850,10 +886,18 @@ def main() -> int:
 
     def on_trial_recorded(**kwargs: Any) -> None:
         trial = kwargs["trial"]
+        trial_iteration = int(kwargs.get("iteration") or 0)
+        trial_status = getattr(getattr(trial, "status", ""), "value", str(getattr(trial, "status", "")))
+        diagnostic_suffix = " diagnostic=true" if kwargs.get("diagnostic") else ""
+        _emit_campaign_progress(
+            f"round {trial_iteration} task complete: task_id={trial.task_id} "
+            f"status={trial_status} score={float(getattr(trial, 'score', 0.0)):.4f} "
+            f"wall_time={float(getattr(trial, 'wall_time_seconds', 0.0)):.1f}s{diagnostic_suffix}"
+        )
         _record_campaign_trial(
             campaign_state,
             trial,
-            iteration=int(kwargs.get("iteration") or 0),
+            iteration=trial_iteration,
             summary_id=str(kwargs.get("summary_id") or ""),
         )
         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
@@ -1039,9 +1083,16 @@ def main() -> int:
                         "epoch rollover bookkeeping; configure at least one task"
                     )
 
+            round_number = loop.iteration + 1
+            _emit_campaign_progress(
+                f"round {round_number} start: campaign={args.campaign_id} "
+                f"tasks={_format_progress_task_list(tasks)} "
+                f"count={len(tasks)} concurrency={round_task_concurrency}"
+            )
+
             pre_regression_enabled = _pre_regression_should_run(
                 regression_plan,
-                iteration=loop.iteration + 1,
+                iteration=round_number,
                 last_codex_update_summary=last_codex_update_summary,
                 submit_requested=bool(args.submit or args.submit_check),
                 update_policy=update_policy,
@@ -1075,7 +1126,20 @@ def main() -> int:
                     )
                     pre_receipt_path.unlink(missing_ok=True)
                     pre_argv = [*pre_argv, "--receipt-path", str(pre_receipt_path)]
+                _emit_campaign_progress(
+                    f"round {round_number} regression_gate start: phase=pre lane={regression_lane}"
+                )
                 pre_result = _run_regression(pre_argv)
+                _emit_campaign_progress(
+                    f"round {round_number} regression_gate result: phase=pre lane={regression_lane} "
+                    f"status={'passed' if pre_result.returncode == 0 else 'failed'} "
+                    f"returncode={pre_result.returncode}"
+                    + (
+                        f" failed_tasks={_format_progress_task_list(pre_result.failed_tasks)}"
+                        if pre_result.failed_tasks
+                        else ""
+                    )
+                )
                 if pre_result.returncode == 0 and regression_lane == "full":
                     verified_pre_full = _regression_verified_full_evidence(
                         [pre_result],
@@ -1162,6 +1226,60 @@ def main() -> int:
             if not codex_update_enabled:
                 loop.system.update_engine = None
 
+            codex_progress_emitted = False
+            orig_run_update = None
+            had_instance_run_update = False
+            wrapped_run_update = False
+            if (
+                codex_update_enabled
+                and update_engine is not None
+                and callable(getattr(update_engine, "run_update", None))
+            ):
+                orig_run_update = update_engine.run_update
+                had_instance_run_update = "run_update" in getattr(
+                    update_engine, "__dict__", {}
+                )
+
+                def _logged_run_update(*u_args: Any, **u_kwargs: Any) -> Any:
+                    nonlocal codex_progress_emitted
+                    failures_arg = u_kwargs.get("failures")
+                    if failures_arg is None and u_args:
+                        failures_arg = u_args[0]
+                    failure_list = list(failures_arg or [])
+                    failure_tasks = [
+                        str(getattr(item, "task_id", "") or "")
+                        for item in failure_list
+                        if str(getattr(item, "task_id", "") or "")
+                    ]
+                    _emit_campaign_progress(
+                        f"round {round_number} codex_update start: "
+                        f"failures={len(failure_list)} "
+                        f"tasks={_format_progress_task_list(failure_tasks)}"
+                    )
+                    result = orig_run_update(*u_args, **u_kwargs)
+                    outcome = _classify_codex_update_outcome(result)
+                    changed_files = [
+                        str(path)
+                        for path in (
+                            getattr(getattr(result, "review", None), "changed_files", [])
+                            or []
+                        )
+                    ]
+                    packet_id = _codex_packet_id_from_run(result)
+                    _emit_campaign_progress(
+                        f"round {round_number} codex_update result: outcome={outcome} "
+                        f"changed_files={len(changed_files)}"
+                        + (f" packet_id={packet_id}" if packet_id else "")
+                    )
+                    codex_progress_emitted = True
+                    return result
+
+                try:
+                    update_engine.run_update = _logged_run_update
+                    wrapped_run_update = True
+                except (AttributeError, TypeError):
+                    wrapped_run_update = False
+
             try:
                 summary = loop.run_iteration(
                     tasks=tasks,
@@ -1190,6 +1308,14 @@ def main() -> int:
                     ),
                 )
             finally:
+                if wrapped_run_update and update_engine is not None:
+                    try:
+                        if had_instance_run_update:
+                            update_engine.run_update = orig_run_update
+                        else:
+                            delattr(update_engine, "run_update")
+                    except (AttributeError, TypeError):
+                        pass
                 loop.system.update_engine = update_engine
             update_run_after = (
                 getattr(update_engine, "_last_run", None)
@@ -1289,6 +1415,25 @@ def main() -> int:
                 update_last_accepted=not rollback_conflict,
             )
             if update_run_after is not None and update_run_after is not update_run_before:
+                if not codex_progress_emitted:
+                    outcome = _classify_codex_update_outcome(update_run_after)
+                    changed_files = [
+                        str(path)
+                        for path in (
+                            getattr(
+                                getattr(update_run_after, "review", None),
+                                "changed_files",
+                                [],
+                            )
+                            or []
+                        )
+                    ]
+                    packet_id = _codex_packet_id_from_run(update_run_after)
+                    _emit_campaign_progress(
+                        f"round {loop.iteration} codex_update result: outcome={outcome} "
+                        f"changed_files={len(changed_files)}"
+                        + (f" packet_id={packet_id}" if packet_id else "")
+                    )
                 _record_codex_update_run_event(
                     campaign_state,
                     iteration=loop.iteration,
@@ -1344,7 +1489,20 @@ def main() -> int:
                     )
                     post_receipt_path.unlink(missing_ok=True)
                     post_argv = [*post_argv, "--receipt-path", str(post_receipt_path)]
+                _emit_campaign_progress(
+                    f"round {loop.iteration} regression_gate start: phase=post lane={regression_lane}"
+                )
                 post_result = _run_regression(post_argv)
+                _emit_campaign_progress(
+                    f"round {loop.iteration} regression_gate result: phase=post lane={regression_lane} "
+                    f"status={'passed' if post_result.returncode == 0 else 'failed'} "
+                    f"returncode={post_result.returncode}"
+                    + (
+                        f" failed_tasks={_format_progress_task_list(post_result.failed_tasks)}"
+                        if post_result.failed_tasks
+                        else ""
+                    )
+                )
                 if post_result.returncode != 0:
                     recovered = _recover_from_codex_validation_failure(
                         loop,
@@ -1436,7 +1594,20 @@ def main() -> int:
                         )
                         holdout_receipt_path.unlink(missing_ok=True)
                         holdout_argv = [*holdout_argv, "--receipt-path", str(holdout_receipt_path)]
+                    _emit_campaign_progress(
+                        f"round {loop.iteration} regression_gate start: phase=holdout lane={regression_lane}"
+                    )
                     holdout_result = _run_regression(holdout_argv)
+                    _emit_campaign_progress(
+                        f"round {loop.iteration} regression_gate result: phase=holdout lane={regression_lane} "
+                        f"status={'passed' if holdout_result.returncode == 0 else 'failed'} "
+                        f"returncode={holdout_result.returncode}"
+                        + (
+                            f" failed_tasks={_format_progress_task_list(holdout_result.failed_tasks)}"
+                            if holdout_result.failed_tasks
+                            else ""
+                        )
+                    )
                     if holdout_result.returncode != 0:
                         recovered = _recover_from_codex_validation_failure(
                             loop,
@@ -1520,7 +1691,20 @@ def main() -> int:
                     "--receipt-path",
                     str(submit_reg_receipt),
                 ]
+                _emit_campaign_progress(
+                    f"round {loop.iteration} regression_gate start: phase=submit lane={regression_lane}"
+                )
                 submit_reg_result = _run_regression(submit_reg_argv)
+                _emit_campaign_progress(
+                    f"round {loop.iteration} regression_gate result: phase=submit lane={regression_lane} "
+                    f"status={'passed' if submit_reg_result.returncode == 0 else 'failed'} "
+                    f"returncode={submit_reg_result.returncode}"
+                    + (
+                        f" failed_tasks={_format_progress_task_list(submit_reg_result.failed_tasks)}"
+                        if submit_reg_result.failed_tasks
+                        else ""
+                    )
+                )
                 if submit_reg_result.returncode == 0:
                     post_regression_passed = _regression_verified_full_evidence(
                         [submit_reg_result],
@@ -1644,7 +1828,7 @@ def main() -> int:
                     if mission_debug:
                         report["mission_debug"] = mission_debug
                         _write_campaign_report(memory_path, args.campaign_id, report)
-                    print(json.dumps(report, indent=2))
+                    print(json.dumps(report, indent=2), flush=True)
                     return 1
                 if submit_result.terminal:
                     stopped_reason = "submit terminal action"
@@ -1740,7 +1924,7 @@ def main() -> int:
     if mission_debug:
         report["mission_debug"] = mission_debug
         _write_campaign_report(memory_path, args.campaign_id, report)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2), flush=True)
     if interrupted_signal is not None:
         return 128 + interrupted_signal[0]
     return 0
@@ -3545,12 +3729,14 @@ def _run_between_round_docker_cleanup(*, iteration: int) -> dict[str, Any]:
             print(
                 f"[warning] between-round docker cleanup failed (exit {completed.returncode}): {event['error']}",
                 file=sys.stderr,
+                flush=True,
             )
     except Exception as exc:  # pragma: no cover - defensive best-effort guard
         event["error"] = str(exc)
         print(
             f"[warning] between-round docker cleanup error: {exc}",
             file=sys.stderr,
+            flush=True,
         )
     return event
 
@@ -5534,9 +5720,9 @@ def _run_regression(argv: list[str]) -> RegressionRunResult:
         stderr or "",
     )
     if completed.stdout:
-        print(completed.stdout, end="")
+        print(completed.stdout, end="", file=sys.stderr, flush=True)
     if completed.stderr:
-        print(completed.stderr, end="", file=sys.stderr)
+        print(completed.stderr, end="", file=sys.stderr, flush=True)
     return RegressionRunResult(
         returncode=completed.returncode,
         failed_tasks=_parse_regression_failed_tasks(completed.stdout),
@@ -10340,6 +10526,9 @@ def _recover_from_codex_validation_failure(
         reason=reason,
     )
     if rolled_back:
+        _emit_campaign_progress(
+            f"codex_update result: outcome=rolled_back marker={failure_marker}"
+        )
         _mark_codex_update_rolled_back(summary, failure_marker)
         source_summary = getattr(summary, "_source_summary", None)
         if source_summary is not None and source_summary is not summary:

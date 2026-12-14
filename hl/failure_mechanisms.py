@@ -1393,6 +1393,135 @@ def failure_mechanism_names_for_trial(trial: Any) -> list[str]:
     return [mechanism.name for mechanism in failure_mechanisms_for_trial(trial)]
 
 
+_SELF_REFERENTIAL_TELEMETRY_KEY_PATTERN = (
+    r"[a-z][a-z0-9_]*(?:"
+    r"_pivot|_mechanism|_contract|_contracts|_stop_condition|_audit_only"
+    r"|_limit_driven|_preflight_required|_preflight_turn"
+    r"|_preflight_reference_turn|_observed_turn|_touched_turn"
+    r"|_artifact_path|_source_context_paths"
+    r")"
+)
+_QUOTED_BOOL_FALSE_TELEMETRY_RE = re.compile(
+    r"""(?:\\?["'])[a-z][a-z0-9_]*_[a-z0-9_]*(?:\\?["'])\s*:\s*false\b""",
+    re.IGNORECASE,
+)
+_QUOTED_EMPTY_SCHEMA_TELEMETRY_RE = re.compile(
+    rf"""(?:\\?["']){_SELF_REFERENTIAL_TELEMETRY_KEY_PATTERN}(?:\\?["'])\s*:\s*(?:false|null|none|\[\s*\]|\\?""|\\?''|0\b)""",
+    re.IGNORECASE,
+)
+_UNQUOTED_FALSE_SCHEMA_TELEMETRY_RE = re.compile(
+    rf"""(?<![a-z0-9_]){_SELF_REFERENTIAL_TELEMETRY_KEY_PATTERN}\s*(?:=|:)\s*(?:false|null|none|\[\s*\])(?![a-z0-9_])""",
+    re.IGNORECASE,
+)
+_HARNESS_GUARD_BOILERPLATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"A prior dependency recovery checkpoint already instructed the Worker[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"Prior campaign analysis for this task already recorded dependency/toolchain expansion[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"Do not start another package install,\s*package update,\s*wheel build,\s*R CMD INSTALL[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"do not replace (?:a failing package manager|package-manager failure|missing RDFLib/SPARQL tooling|the verifier's mp\.spawn contract) with[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"Do not restart (?:full VM/QEMU/boot-wait|PyStan,\s*RStan,\s*httpstan,\s*StanHeaders)[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"(Package-management timeout guard:)[^\n]*",
+            re.IGNORECASE,
+        ),
+        r"\1",
+    ),
+    (
+        re.compile(
+            r"(?:Structured CSV/table|DNA primer|SPARQL static|PyTorch distributed|Dataset-shard generalization) preflight is pending[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"Dependency recovery checkpoint:\s*repeated package/tool setup failures are now blocking task progress\.[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"This is a recovery guard(?: from historical evidence)?,\s*not a[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+)
+_STAN_IDENTIFIER_RE = re.compile(
+    r"(?<![a-z0-9_])(?:rstan|pystan|httpstan|cmdstanpy|stanheaders)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+_FASTTEXT_IDENTIFIER_RE = re.compile(
+    r"(?<![a-z0-9_])fasttext(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+_DEPENDENCY_STACK_IDENTIFIER_RE = re.compile(
+    r"(?<![a-z0-9_])(?:fasttext|pystan|rstan|httpstan|cmdstanpy)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _strip_self_referential_telemetry(text: str) -> str:
+    """Remove boolean-false and empty self-referential Worker telemetry fields."""
+
+    if not text:
+        return ""
+    cleaned = _QUOTED_EMPTY_SCHEMA_TELEMETRY_RE.sub("", text)
+    cleaned = _QUOTED_BOOL_FALSE_TELEMETRY_RE.sub("", cleaned)
+    cleaned = _UNQUOTED_FALSE_SCHEMA_TELEMETRY_RE.sub("", cleaned)
+    return cleaned
+
+
+def _strip_harness_guard_boilerplate(text: str) -> str:
+    """Strip harness-authored recovery advice prose while preserving blocked commands."""
+
+    if not text:
+        return ""
+    cleaned = text
+    for pattern, replacement in _HARNESS_GUARD_BOILERPLATE_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
+def _sanitize_mechanism_text(text: str) -> str:
+    """Strip self-referential telemetry metadata and harness guard boilerplate."""
+
+    if not text:
+        return ""
+    return _strip_harness_guard_boilerplate(_strip_self_referential_telemetry(text))
+
+
 def _trial_text(trial: Any) -> str:
     parts: list[str] = [
         str(getattr(trial, "verifier_output", "") or ""),
@@ -1420,7 +1549,8 @@ def _trial_text(trial: Any) -> str:
         arguments = raw.get("arguments") or raw.get("args")
         if isinstance(arguments, dict):
             parts.extend(str(value or "") for value in arguments.values())
-    return "\n".join(part for part in parts if part)
+    raw_text = "\n".join(part for part in parts if part)
+    return _sanitize_mechanism_text(raw_text)
 
 
 def _trial_status_allows_dependency_loop_mechanism(trial: Any) -> bool:
@@ -1705,7 +1835,8 @@ def _specific_dependency_evidence_line(
 
 
 def _has_stan_dependency_stack_loop(trial: Any, text: str) -> bool:
-    lowered = f"{getattr(trial, 'task_id', '')}\n{text}".lower()
+    sanitized = _sanitize_mechanism_text(text)
+    lowered = f"{getattr(trial, 'task_id', '')}\n{sanitized}".lower()
     phrase_markers = (
         "rstan-to-pystan",
         "mcmc-sampling-stan",
@@ -1715,26 +1846,24 @@ def _has_stan_dependency_stack_loop(trial: Any, text: str) -> bool:
         "pip install pystan",
         "pip install httpstan",
         "r-cran-rstan",
-        "stanheaders",
-        "cmdstanpy",
-        "httpstan",
-        "pystan",
         "gp_rstan.r",
+        "pystan_analysis.py",
         "hierarchical_model.stan",
         "rstan::sampling",
     )
     if any(marker in lowered for marker in phrase_markers):
         return True
-    return re.search(r"(?<![a-z0-9_])rstan(?![a-z0-9_])", lowered) is not None
+    return _STAN_IDENTIFIER_RE.search(lowered) is not None
 
 
 def _has_fasttext_artifact_dependency_loop(trial: Any, text: str) -> bool:
-    lowered = f"{getattr(trial, 'task_id', '')}\n{text}".lower()
-    if "fasttext" not in lowered and "__label__" not in lowered:
+    sanitized = _sanitize_mechanism_text(text)
+    lowered = f"{getattr(trial, 'task_id', '')}\n{sanitized}".lower()
+    if _FASTTEXT_IDENTIFIER_RE.search(lowered) is None and "__label__" not in lowered:
         return False
     return _trial_or_text_has_any(
         trial,
-        text,
+        sanitized,
         (
             "train-fasttext",
             "pip install fasttext",
@@ -1768,7 +1897,8 @@ def _has_cross_arch_toolchain_dependency_loop(trial: Any, text: str) -> bool:
 
 
 def _has_ml_cv_heavy_import_dependency_loop(trial: Any, text: str) -> bool:
-    lowered = f"{getattr(trial, 'task_id', '')}\n{text}".lower()
+    sanitized = _sanitize_mechanism_text(text)
+    lowered = f"{getattr(trial, 'task_id', '')}\n{sanitized}".lower()
     ml_cv_context = any(
         marker in lowered
         for marker in (
@@ -1904,7 +2034,8 @@ def _has_cython_extension_optional_import_contract_evidence(
     trial: Any,
     text: str,
 ) -> bool:
-    lowered = f"{getattr(trial, 'task_id', '')}\n{text}".lower()
+    sanitized = _sanitize_mechanism_text(text)
+    lowered = f"{getattr(trial, 'task_id', '')}\n{sanitized}".lower()
     cython_context = any(
         marker in lowered
         for marker in (
@@ -1945,9 +2076,10 @@ def _has_cython_extension_optional_import_contract_evidence(
 
 
 def _has_cython_extension_optional_import_dependency_loop(trial: Any, text: str) -> bool:
-    if not _has_cython_extension_optional_import_contract_evidence(trial, text):
+    sanitized = _sanitize_mechanism_text(text)
+    if not _has_cython_extension_optional_import_contract_evidence(trial, sanitized):
         return False
-    lowered = f"{getattr(trial, 'task_id', '')}\n{text}".lower()
+    lowered = f"{getattr(trial, 'task_id', '')}\n{sanitized}".lower()
     dependency_chase = any(
         marker in lowered
         for marker in (
@@ -1963,7 +2095,8 @@ def _has_cython_extension_optional_import_dependency_loop(trial: Any, text: str)
 
 
 def _has_numpy_eigensolver_dependency_loop(trial: Any, text: str) -> bool:
-    lowered = f"{getattr(trial, 'task_id', '')}\n{text}".lower()
+    sanitized = _sanitize_mechanism_text(text)
+    lowered = f"{getattr(trial, 'task_id', '')}\n{sanitized}".lower()
     linear_algebra_context = any(
         marker in lowered
         for marker in (
@@ -2017,7 +2150,8 @@ def _trial_or_text_has_any(
     text: str,
     markers: tuple[str, ...],
 ) -> bool:
-    lowered = f"{getattr(trial, 'task_id', '')}\n{text}".lower()
+    sanitized = _sanitize_mechanism_text(text)
+    lowered = f"{getattr(trial, 'task_id', '')}\n{sanitized}".lower()
     return any(marker.lower() in lowered for marker in markers)
 
 
@@ -2036,13 +2170,15 @@ def _trial_mechanism_events(trial: Any) -> list[dict[str, Any]]:
         file_path = _event_file_path(raw)
         if not command and file_path:
             command = f"{str(raw.get('tool') or raw.get('name') or 'file')} {file_path}"
-        output = "\n".join(
-            part
-            for part in [
-                _event_string(raw, "output", "stdout", "stderr", "error", "content"),
-                _event_string(raw.get("metadata"), "reason", "guard", "blocked_by"),
-            ]
-            if part
+        output = _sanitize_mechanism_text(
+            "\n".join(
+                part
+                for part in [
+                    _event_string(raw, "output", "stdout", "stderr", "error", "content"),
+                    _event_string(raw.get("metadata"), "reason", "guard", "blocked_by"),
+                ]
+                if part
+            )
         )
         metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
         events.append(
@@ -2094,7 +2230,11 @@ def _event_timed_out(raw: dict[str, Any]) -> bool:
 
 
 def _event_has_dependency_evidence(event: dict[str, Any]) -> bool:
-    text = f"{event.get('command', '')}\n{event.get('output', '')}".lower()
+    text = _sanitize_mechanism_text(
+        f"{event.get('command', '')}\n{event.get('output', '')}"
+    ).lower()
+    if _DEPENDENCY_STACK_IDENTIFIER_RE.search(text) is not None:
+        return True
     return any(
         marker in text
         for marker in (
@@ -2121,11 +2261,6 @@ def _event_has_dependency_evidence(event: dict[str, Any]) -> bool:
             "gcc-mips",
             "g++-mips",
             "mipsel-linux-gnu",
-            "fasttext",
-            "pystan",
-            "rstan",
-            "httpstan",
-            "cmdstanpy",
             "package-manager command timeout was capped",
             "blocked repeated dependency timeout path",
             "blocked repeated dependency failure path",

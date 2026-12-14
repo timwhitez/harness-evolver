@@ -370,7 +370,7 @@ def test_mission_planner_prefers_attributed_failure_buckets():
     assert first.allowed_edit_paths == ["bench", "tests"]
     assert first.priority == "P1"
     verifier = packet.feature_candidates[2]
-    assert verifier.allowed_edit_paths == ["harness", "tests"]
+    assert verifier.allowed_edit_paths == ["harness", "crates", "tests"]
     assert "status-only" in verifier.rationale
 
 
@@ -452,7 +452,7 @@ def test_mission_planner_splits_attributed_candidates_by_failure_mechanism():
     artifact = packet.feature_candidates[1]
     assert artifact.target_tasks == ["db-wal-recovery"]
     assert "harness/tools/verify" in artifact.affected_components
-    assert artifact.allowed_edit_paths == ["bench", "harness", "tests"]
+    assert artifact.allowed_edit_paths == ["bench", "crates", "harness", "hl", "tests"]
     assert packet.evidence_summary["max_features_stop_condition"] is False
     _assert_no_stop_conditions(packet.model_dump())
 

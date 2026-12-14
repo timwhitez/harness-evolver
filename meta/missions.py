@@ -33,11 +33,20 @@ LOGICAL_COMPONENT_EDIT_ROOTS: dict[str, tuple[str, ...]] = {
     "context": ("harness", "crates"),
     "entrypoint": ("bench", "harness", "crates"),
     "planning": ("harness", "crates"),
-    "prompts": ("harness",),
+    "prompts": ("harness", "crates"),
     "recovery": ("harness", "crates"),
     "tools": ("harness",),
-    "verification": ("harness",),
+    "verification": ("harness", "crates"),
     "worker_loop": ("bench", "crates", "harness"),
+}
+
+COMPONENT_PREFIX_EDIT_ROOTS: dict[str, tuple[str, ...]] = {
+    "bench/agent": ("bench", "crates"),
+    "bench/_agent_bridge": ("bench", "crates"),
+    "bench/resources/hl-worker-core": ("bench", "crates"),
+    "crates/hl-worker-core": ("crates", "bench"),
+    "harness/tools/verify": ("harness", "crates"),
+    "harness/recovery": ("harness", "crates"),
 }
 
 
@@ -95,6 +104,7 @@ class MissionPlanner:
         *,
         source: str = "trial_failures",
         max_features: int = 6,
+        allowed_edit_paths: list[str] | None = None,
     ) -> MissionDebugPacket:
         task_results = [self._trial_result_dict(trial) for trial in trials]
         summary = {
@@ -108,6 +118,7 @@ class MissionPlanner:
             summary,
             source_path=source,
             max_features=max_features,
+            allowed_edit_paths=allowed_edit_paths,
         )
 
     def from_campaign_file(
@@ -116,6 +127,7 @@ class MissionPlanner:
         *,
         max_features: int = 6,
         covered_mechanism_signatures: list[str] | None = None,
+        allowed_edit_paths: list[str] | None = None,
     ) -> MissionDebugPacket:
         import json
 
@@ -126,6 +138,7 @@ class MissionPlanner:
             source_path=str(summary_path),
             max_features=max_features,
             covered_mechanism_signatures=covered_mechanism_signatures,
+            allowed_edit_paths=allowed_edit_paths,
         )
 
     def from_campaign_summary(
@@ -135,8 +148,19 @@ class MissionPlanner:
         source_path: str = "",
         max_features: int = 6,
         covered_mechanism_signatures: list[str] | None = None,
+        allowed_edit_paths: list[str] | None = None,
     ) -> MissionDebugPacket:
         covered = self._normalize_covered_signatures(covered_mechanism_signatures)
+        packet_allowed_paths = (
+            list(allowed_edit_paths)
+            if allowed_edit_paths is not None
+            else (
+                list(summary.get("allowed_edit_paths"))
+                if isinstance(summary.get("allowed_edit_paths"), list)
+                and summary.get("allowed_edit_paths")
+                else None
+            )
+        )
         task_results = list(summary.get("task_results") or [])
         score_history = list(summary.get("score_history") or [])
         last_score = score_history[-1] if score_history else {}
@@ -187,6 +211,7 @@ class MissionPlanner:
             status_counts=status_counts,
             validation_contracts=[contract.id for contract in packet.validation_contracts],
             max_features=max_features,
+            packet_allowed_edit_paths=packet_allowed_paths,
         )
         packet.candidate_audit = list(candidates)
         if covered:
@@ -285,10 +310,12 @@ class MissionPlanner:
         status_counts: Counter[str],
         validation_contracts: list[str],
         max_features: int,
+        packet_allowed_edit_paths: list[str] | None = None,
     ) -> list[MissionFeatureCandidate]:
         attributed_candidates = self._attributed_feature_candidates(
             task_results=task_results,
             validation_contracts=validation_contracts,
+            packet_allowed_edit_paths=packet_allowed_edit_paths,
         )
         _ = max_features
         if attributed_candidates:
@@ -311,7 +338,10 @@ class MissionPlanner:
                         "hl/attribution.py",
                         "meta/packager.py",
                     ],
-                    allowed_edit_paths=["bench", "hl", "meta", "scripts", "tests"],
+                    allowed_edit_paths=self.intersect_allowed_edit_paths(
+                        ["bench", "hl", "meta", "scripts", "tests"],
+                        packet_allowed_edit_paths,
+                    ),
                     validation_contracts=validation_contracts,
                     success_signal="Error trials include actionable category, component, and repair-scope evidence.",
                     priority="P1",
@@ -330,10 +360,15 @@ class MissionPlanner:
                     affected_components=[
                         "bench/harbor.py",
                         "bench/trajectory.py",
+                        "crates/hl-worker-core/src/main.rs",
                         "harness/recovery/retry.py",
+                        "hl/attribution.py",
                         "config/trials.yaml",
                     ],
-                    allowed_edit_paths=["bench", "harness", "config", "tests"],
+                    allowed_edit_paths=self.intersect_allowed_edit_paths(
+                        ["bench", "crates", "harness", "hl", "config", "tests"],
+                        packet_allowed_edit_paths,
+                    ),
                     validation_contracts=validation_contracts,
                     success_signal="Timeout evidence distinguishes Docker build, task runtime, verifier, and LLM phases.",
                     priority="P1",
@@ -354,7 +389,10 @@ class MissionPlanner:
                         "harness/tools/verify.py",
                         "harness/context/trajectory_pack.py",
                     ],
-                    allowed_edit_paths=["crates", "harness", "tests"],
+                    allowed_edit_paths=self.intersect_allowed_edit_paths(
+                        ["crates", "bench", "harness", "tests"],
+                        packet_allowed_edit_paths,
+                    ),
                     validation_contracts=validation_contracts,
                     success_signal="A focused rerun improves score or produces richer verifier-grounded diagnostics.",
                     priority="P2",
@@ -371,7 +409,10 @@ class MissionPlanner:
                     ),
                     target_tasks=self._tasks_with_status(task_results, {"passed"}),
                     affected_components=["hl/memory.py", "hl/loop.py", "scripts/regression_check.py"],
-                    allowed_edit_paths=["hl", "scripts", "tests"],
+                    allowed_edit_paths=self.intersect_allowed_edit_paths(
+                        ["hl", "scripts", "tests"],
+                        packet_allowed_edit_paths,
+                    ),
                     validation_contracts=["contract-unit-suite", "contract-dry-run-regression"],
                     success_signal="Solved-task snapshots are discoverable and run before accepting edits.",
                     priority="P2",
@@ -385,7 +426,10 @@ class MissionPlanner:
                     rationale="No failure-heavy bucket dominates; external loop should select a narrow next experiment.",
                     target_tasks=self._all_task_ids(task_results),
                     affected_components=["crates/hl-worker-core/src/main.rs", "harness", "meta"],
-                    allowed_edit_paths=["crates", "harness", "meta", "tests"],
+                    allowed_edit_paths=self.intersect_allowed_edit_paths(
+                        ["crates", "bench", "harness", "meta", "tests"],
+                        packet_allowed_edit_paths,
+                    ),
                     validation_contracts=validation_contracts,
                     success_signal="Next campaign summary shows non-negative score movement with no regression loss.",
                     priority="P3",
@@ -440,6 +484,7 @@ class MissionPlanner:
         *,
         task_results: list[dict[str, Any]],
         validation_contracts: list[str],
+        packet_allowed_edit_paths: list[str] | None = None,
     ) -> list[MissionFeatureCandidate]:
         mechanism_buckets = self._mechanism_attribution_buckets(task_results)
         if mechanism_buckets:
@@ -448,6 +493,7 @@ class MissionPlanner:
                     bucket,
                     validation_contracts=validation_contracts,
                     mechanism_scoped=True,
+                    packet_allowed_edit_paths=packet_allowed_edit_paths,
                 )
                 for bucket in mechanism_buckets
             ]
@@ -459,6 +505,7 @@ class MissionPlanner:
                 bucket,
                 validation_contracts=validation_contracts,
                 mechanism_scoped=False,
+                packet_allowed_edit_paths=packet_allowed_edit_paths,
             )
             for bucket in buckets
         ]
@@ -469,14 +516,52 @@ class MissionPlanner:
         *,
         validation_contracts: list[str],
         mechanism_scoped: bool,
+        packet_allowed_edit_paths: list[str] | None = None,
     ) -> MissionFeatureCandidate:
         category = str(bucket["failure_category"])
         mechanism = str(bucket.get("mechanism") or "")
         components = bucket["affected_components"]
         infrastructure = bool(bucket.get("infrastructure"))
+        timeout_phases = {
+            str(phase).strip().lower()
+            for phase in (bucket.get("timeout_phases") or [])
+            if str(phase).strip()
+        }
+        statuses = {
+            str(status).strip().lower(): int(count)
+            for status, count in (bucket.get("statuses") or {}).items()
+            if str(status).strip()
+        }
         allowed_paths = self._allowed_paths_for_components(components)
         if infrastructure and "bench" not in allowed_paths:
             allowed_paths.insert(0, "bench")
+        if not infrastructure:
+            if self._bucket_implicates_worker_core(
+                category=category,
+                mechanism=mechanism,
+                components=components,
+                timeout_phases=timeout_phases,
+                statuses=statuses,
+            ):
+                self._insert_edit_root_before_tests(allowed_paths, "crates")
+                if any(
+                    self._component_is_worker_core_backed(comp)
+                    for comp in components
+                ) or "agent_execution" in timeout_phases:
+                    self._insert_edit_root_before_tests(allowed_paths, "bench")
+            if self._bucket_implicates_hl_attribution(
+                category=category,
+                mechanism=mechanism,
+                components=components,
+                mechanism_scoped=mechanism_scoped,
+                timeout_phases=timeout_phases,
+                statuses=statuses,
+            ):
+                self._insert_edit_root_before_tests(allowed_paths, "hl")
+        allowed_paths = self.intersect_allowed_edit_paths(
+            allowed_paths,
+            packet_allowed_edit_paths,
+        )
         if mechanism_scoped:
             candidate_id = "mission-attributed-" + self._slug(
                 category + "-" + mechanism
@@ -656,15 +741,137 @@ class MissionPlanner:
     def _allowed_paths_for_components(self, components: list[str]) -> list[str]:
         paths: list[str] = []
         for component in components:
-            root = str(component).strip().split("/", 1)[0]
+            normalized = str(component).strip().lstrip("./")
+            if not normalized:
+                continue
+            root = normalized.split("/", 1)[0]
             if root in REPO_EDIT_ROOTS and root not in paths:
                 paths.append(root)
+            for prefix, mapped_roots in COMPONENT_PREFIX_EDIT_ROOTS.items():
+                if (
+                    normalized == prefix
+                    or normalized.startswith(prefix + "/")
+                    or normalized.startswith(prefix + ".")
+                ):
+                    for mapped_root in mapped_roots:
+                        if mapped_root not in paths:
+                            paths.append(mapped_root)
             for mapped_root in LOGICAL_COMPONENT_EDIT_ROOTS.get(root, ()):
                 if mapped_root not in paths:
                     paths.append(mapped_root)
         if "tests" not in paths:
             paths.append("tests")
         return paths or ["harness", "tests"]
+
+    @staticmethod
+    def _insert_edit_root_before_tests(paths: list[str], root: str) -> None:
+        if root not in REPO_EDIT_ROOTS or root in paths:
+            return
+        if "tests" in paths:
+            paths.insert(paths.index("tests"), root)
+        else:
+            paths.append(root)
+
+    @staticmethod
+    def _component_is_worker_core_backed(component: str) -> bool:
+        normalized = str(component).strip().lstrip("./").lower()
+        return any(
+            normalized == prefix
+            or normalized.startswith(prefix + "/")
+            or normalized.startswith(prefix + ".")
+            for prefix in (
+                "bench/agent",
+                "bench/_agent_bridge",
+                "bench/resources/hl-worker-core",
+                "crates/hl-worker-core",
+                "worker_loop",
+            )
+        )
+
+    def _bucket_implicates_worker_core(
+        self,
+        *,
+        category: str,
+        mechanism: str,
+        components: list[str],
+        timeout_phases: set[str],
+        statuses: dict[str, int],
+    ) -> bool:
+        if "agent_execution" in timeout_phases or statuses.get("timeout", 0) > 0:
+            return True
+        lowered = f"{category} {mechanism}".lower()
+        if any(
+            token in lowered
+            for token in (
+                "timeout",
+                "mechanism",
+                "contract",
+                "loop",
+                "verifier",
+                "verification",
+                "recovery",
+                "worker",
+                "tool",
+            )
+        ):
+            return True
+        return any(self._component_is_worker_core_backed(comp) for comp in components)
+
+    @staticmethod
+    def _bucket_implicates_hl_attribution(
+        *,
+        category: str,
+        mechanism: str,
+        components: list[str],
+        mechanism_scoped: bool,
+        timeout_phases: set[str],
+        statuses: dict[str, int],
+    ) -> bool:
+        if mechanism_scoped:
+            return True
+        if any(str(comp).strip().lstrip("./").split("/", 1)[0] == "hl" for comp in components):
+            return True
+        lowered = f"{category} {mechanism}".lower()
+        if any(
+            token in lowered
+            for token in (
+                "mechanism",
+                "dependency_loop",
+                "attribution",
+                "agent_execution_timeout",
+                "loop",
+            )
+        ):
+            return True
+        return "agent_execution" in timeout_phases and statuses.get("timeout", 0) > 0
+
+    @classmethod
+    def intersect_allowed_edit_paths(
+        cls,
+        candidate_paths: list[str],
+        packet_allowed_edit_paths: list[str] | None,
+    ) -> list[str]:
+        """Intersect candidate edit roots safely with packet-level allowed edit paths."""
+
+        normalized_candidate: list[str] = []
+        for path in candidate_paths:
+            root = str(path).strip().lstrip("./").rstrip("/").split("/", 1)[0]
+            if root in REPO_EDIT_ROOTS and root not in normalized_candidate:
+                normalized_candidate.append(root)
+        if not packet_allowed_edit_paths:
+            return normalized_candidate or ["harness", "tests"]
+
+        packet_roots: list[str] = []
+        for path in packet_allowed_edit_paths:
+            root = str(path).strip().lstrip("./").rstrip("/").split("/", 1)[0]
+            if root in REPO_EDIT_ROOTS and root not in packet_roots:
+                packet_roots.append(root)
+        if not packet_roots:
+            return normalized_candidate or ["harness", "tests"]
+
+        packet_root_set = set(packet_roots)
+        intersected = [root for root in normalized_candidate if root in packet_root_set]
+        return intersected or packet_roots
 
     def _slug(self, value: str) -> str:
         chars = []

@@ -471,10 +471,12 @@ fi
 # honoring any caller-exported HL_WORKER_RUST_BIN.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
+export PYTHONUNBUFFERED=1
 
 # Assemble scripts/run_campaign.py command
 CMD=(
   "$PYTHON_BIN"
+  -u
   "$REPO_ROOT/scripts/run_campaign.py"
 )
 
@@ -569,7 +571,7 @@ cleanup_on_exit() {
   fi
   if [[ "$RUN_STARTED" -eq 1 && -n "${PYTHON_BIN:-}" && -f "$REPO_ROOT/scripts/docker_cleanup.py" ]]; then
     log_info "Running post-exit HL-only Docker container cleanup..."
-    "$PYTHON_BIN" "$REPO_ROOT/scripts/docker_cleanup.py" --mode containers --execute >&2 || true
+    "$PYTHON_BIN" -u "$REPO_ROOT/scripts/docker_cleanup.py" --mode containers --execute >&2 || true
   fi
   exit "$exit_code"
 }
