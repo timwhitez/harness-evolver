@@ -306,7 +306,8 @@ def load_archived_evaluation_receipts(
     if not sidecar.is_file():
         return []
     receipts: list[dict[str, Any]] = []
-    for line in sidecar.read_text(encoding="utf-8").splitlines():
+    # Split on physical record boundaries; Unicode separators may occur in JSON strings.
+    for line in sidecar.read_text(encoding="utf-8").split("\n"):
         stripped = line.strip()
         if not stripped:
             continue
@@ -343,7 +344,7 @@ def replay_archived_trial_directory(
     original_traj_bytes = traj_jsonl.read_bytes() if traj_jsonl.is_file() else None
     if not pack_data.get("trajectory") and original_traj_bytes is not None:
         events: list[dict[str, Any]] = []
-        for line in original_traj_bytes.decode("utf-8").splitlines():
+        for line in original_traj_bytes.decode("utf-8").split("\n"):
             stripped = line.strip()
             if stripped:
                 decoded = json.loads(stripped)
@@ -358,7 +359,7 @@ def replay_archived_trial_directory(
         try:
             handle.seek(0)
             existing_receipts: list[dict[str, Any]] = []
-            for raw_line in handle.read().splitlines():
+            for raw_line in handle.read().split("\n"):
                 stripped_line = raw_line.strip()
                 if not stripped_line:
                     continue
