@@ -185,7 +185,7 @@ def _attempts_per_task(
 def _exit_code(result, dry_run: bool) -> int:
     if dry_run:
         return 0
-    if not result.eligible:
+    if not result.eligible or result.outcome_unknown:
         return 1
     if result.attempted and result.returncode not in (None, 0):
         return int(result.returncode or 1)
@@ -198,7 +198,10 @@ def _result_payload(result, args: argparse.Namespace, config) -> dict[str, Any]:
         "reasons": result.reasons,
         "command": result.command,
         "intent_path": result.intent_path,
+        "intent_persisted": result.intent_persisted,
         "result_path": result.result_path,
+        "result_persistence_failed": result.result_persistence_failed,
+        "outcome_unknown": result.outcome_unknown,
         "attempted": result.attempted,
         "submitted": result.submitted,
         "returncode": result.returncode,
