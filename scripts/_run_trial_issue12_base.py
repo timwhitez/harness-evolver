@@ -164,6 +164,8 @@ def main() -> int:
     parser.add_argument("--reasoning-effort", default=None)
     parser.add_argument("--reasoning-max-tokens", type=int, default=None)
     parser.add_argument("--max-output-tokens", default=None)
+    parser.add_argument("--model-context-window", type=int, default=None)
+    parser.add_argument("--compaction-char-threshold", type=int, default=None)
     parser.add_argument("--llm-timeout-seconds", type=int, default=None)
     parser.add_argument("--tool-timeout-seconds", type=int, default=None)
     parser.add_argument("--max-retries", type=int, default=None)
@@ -354,6 +356,8 @@ def resolve_agent_config(
     reasoning_effort = getattr(args, "reasoning_effort", None)
     reasoning_max_tokens = getattr(args, "reasoning_max_tokens", None)
     max_output_tokens = getattr(args, "max_output_tokens", None)
+    model_context_window = getattr(args, "model_context_window", None)
+    compaction_char_threshold = getattr(args, "compaction_char_threshold", None)
     llm_timeout_seconds = getattr(args, "llm_timeout_seconds", None)
     tool_timeout_seconds = getattr(args, "tool_timeout_seconds", None)
     max_retries = getattr(args, "max_retries", None)
@@ -389,6 +393,14 @@ def resolve_agent_config(
                 max_output_tokens,
                 worker_max_output_tokens,
             )
+            model_context_window = _prefer_explicit(
+                model_context_window,
+                worker.model_context_window,
+            )
+            compaction_char_threshold = _prefer_explicit(
+                compaction_char_threshold,
+                worker.compaction_char_threshold,
+            )
             llm_timeout_seconds = _prefer_explicit(
                 llm_timeout_seconds,
                 worker.timeout_seconds,
@@ -412,6 +424,8 @@ def resolve_agent_config(
         "reasoning_effort": reasoning_effort,
         "reasoning_max_tokens": reasoning_max_tokens,
         "max_output_tokens": max_output_tokens,
+        "model_context_window": model_context_window,
+        "compaction_char_threshold": compaction_char_threshold,
         "max_turns_audit": max_turns_audit,
         "n_attempts": getattr(args, "n_attempts", None),
         "timeout_seconds": llm_timeout_seconds,

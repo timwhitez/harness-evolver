@@ -112,6 +112,18 @@ def _validate_effective_model_request_values(
             parser.error("max_output_tokens must be positive")
         config["max_output_tokens"] = str(parsed)
 
+    for field_name in ("model_context_window", "compaction_char_threshold"):
+        raw_value = config.get(field_name)
+        if raw_value is not None:
+            parsed = _integer_value(
+                raw_value,
+                field=field_name,
+                parser=parser,
+            )
+            if parsed <= 0:
+                parser.error(f"{field_name} must be positive")
+            config[field_name] = parsed
+
 
 def resolve_agent_config(args: Any, parser: Any) -> dict[str, object]:
     config = _BASE_RESOLVE_AGENT_CONFIG(args, parser)

@@ -1628,6 +1628,9 @@ class HarborGlobTool(HarborEnvironmentTool):
         )
 
 
+DEFAULT_COMPACTION_CHAR_THRESHOLD = 120_000
+
+
 class HLWorkerHarborAgent(BaseAgent):
     """Harbor custom agent that delegates task solving to ``bench.agent.HLAgent``."""
 
@@ -1645,6 +1648,8 @@ class HLWorkerHarborAgent(BaseAgent):
         reasoning_effort: str | None = None,
         reasoning_max_tokens: str | int | None = None,
         max_output_tokens: str | int | None = None,
+        model_context_window: str | int | None = None,
+        compaction_char_threshold: str | int | None = None,
         max_turns: str | int | None = None,
         max_turns_audit: str | int | None = None,
         timeout_seconds: str | int | None = None,
@@ -1665,6 +1670,14 @@ class HLWorkerHarborAgent(BaseAgent):
         self.reasoning_effort = reasoning_effort
         self.reasoning_max_tokens = self._optional_int(reasoning_max_tokens)
         self.max_output_tokens = self._optional_int(max_output_tokens)
+        self.model_context_window = self._optional_positive_int(
+            model_context_window,
+            field_name="model_context_window",
+        )
+        self.compaction_char_threshold = self._optional_positive_int(
+            compaction_char_threshold,
+            field_name="compaction_char_threshold",
+        )
         # Compatibility/audit-only field. Harbor configs may still pass it, but
         # the Worker loop must not receive a turn-count runtime limit.
         self.max_turns_audit = self._optional_int(max_turns_audit)
@@ -1851,6 +1864,8 @@ class HLWorkerHarborAgent(BaseAgent):
                 max_tokens=self.reasoning_max_tokens,
             ),
             max_output_tokens=self.max_output_tokens,
+            model_context_window=self.model_context_window,
+            compaction_char_threshold=self.compaction_char_threshold,
             timeout_seconds=self.timeout_seconds,
             max_retries=self.max_retries,
             extra=(
@@ -1859,8 +1874,23 @@ class HLWorkerHarborAgent(BaseAgent):
                 else {}
             ),
         )
-        return HLAgent(config=config, tool_registry=registry, role_config=role_config,
-                       tool_result_evidence_path=self.logs_dir)
+        return HLAgent(
+            config=config,
+            tool_registry=registry,
+            role_config=role_config,
+            compaction_char_threshold=self._resolved_compaction_char_threshold(),
+            tool_result_evidence_path=self.logs_dir,
+        )
+
+    def _resolved_compaction_char_threshold(self) -> int:
+        if self.compaction_char_threshold is not None:
+            return self.compaction_char_threshold
+        if self.model_context_window is not None:
+            return max(
+                DEFAULT_COMPACTION_CHAR_THRESHOLD,
+                int(self.model_context_window * 2.4),
+            )
+        return DEFAULT_COMPACTION_CHAR_THRESHOLD
 
     def _build_environment_registry(
         self,
@@ -2180,3 +2210,28 @@ class HLWorkerHarborAgent(BaseAgent):
         if value in (None, "", "null"):
             return None
         return int(value)
+
+    def _optional_positive_int(
+        self,
+        value: Any,
+        *,
+        field_name: str,
+    ) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a positive integer, not a boolean")
+        if isinstance(value, str):
+            text = value.strip()
+            if text in ("", "null"):
+                return None
+            if not re.fullmatch(r"[+-]?\d+", text):
+                raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+            parsed = int(text)
+        elif isinstance(value, int):
+            parsed = value
+        else:
+            raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+        if parsed <= 0:
+            raise ValueError(f"{field_name} must be positive, got {parsed}")
+        return parsed

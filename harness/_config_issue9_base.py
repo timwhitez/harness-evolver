@@ -20,6 +20,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictInt,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -97,6 +98,8 @@ class RoleModelConfig(BaseModel):
     model: str
     reasoning: ReasoningConfig = Field(default_factory=ReasoningConfig)
     max_output_tokens: int | None = None
+    model_context_window: int | None = None
+    compaction_char_threshold: int | None = None
     # Single model-provider request timeout. This bounds one LiteLLM call only;
     # the Worker records timeout errors and continues recovery instead of using
     # this as a master, sub-agent, or Worker loop stop condition.
@@ -121,6 +124,23 @@ class RoleModelConfig(BaseModel):
                 f"Unsupported API surface {value!r}. Allowed: {sorted(VALID_OPENAI_APIS)}"
             )
         return normalized
+
+    @field_validator("model_context_window", "compaction_char_threshold", mode="before")
+    @classmethod
+    def validate_positive_context_int(
+        cls,
+        value: Any,
+        info: ValidationInfo,
+    ) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"{info.field_name} must be a positive integer, not a boolean")
+        if not isinstance(value, int):
+            raise ValueError(f"{info.field_name} must be a positive integer")
+        if value <= 0:
+            raise ValueError(f"{info.field_name} must be positive")
+        return value
 
     @model_validator(mode="after")
     def validate_provider_reasoning(self) -> "RoleModelConfig":
@@ -255,6 +275,8 @@ class RoleModelConfig(BaseModel):
 
         if self.extra:
             extra_copy = dict(self.extra)
+            extra_copy.pop("model_context_window", None)
+            extra_copy.pop("compaction_char_threshold", None)
             extra_allowed = extra_copy.pop("allowed_openai_params", None)
             if isinstance(extra_allowed, list):
                 merged_allowed = list(kwargs.get("allowed_openai_params") or [])

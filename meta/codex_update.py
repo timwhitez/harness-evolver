@@ -79,6 +79,7 @@ class CodexUpdateEngine(UpdateEngine):
         model: str = "gpt-5.4",
         sandbox: str = "workspace-write",
         reasoning_effort: str | None = None,
+        model_context_window: int | None = None,
         provider_name: str | None = None,
         provider_base_url: str | None = None,
         provider_env_key: str | None = None,
@@ -99,6 +100,14 @@ class CodexUpdateEngine(UpdateEngine):
         self.model = model
         self.sandbox = sandbox
         self.reasoning_effort = reasoning_effort
+        if model_context_window is not None:
+            if isinstance(model_context_window, bool):
+                raise ValueError("model_context_window must be a positive integer, not a boolean")
+            if not isinstance(model_context_window, int):
+                raise ValueError("model_context_window must be a positive integer")
+            if model_context_window <= 0:
+                raise ValueError("model_context_window must be positive")
+        self.model_context_window = model_context_window
         self.provider_name = provider_name
         self.provider_base_url = provider_base_url
         self.provider_env_key = provider_env_key
@@ -186,6 +195,10 @@ class CodexUpdateEngine(UpdateEngine):
         if self.reasoning_effort and self.reasoning_effort != "none":
             command.extend(
                 ["--config", f'model_reasoning_effort="{self.reasoning_effort}"']
+            )
+        if self.model_context_window is not None:
+            command.extend(
+                ["--config", f"model_context_window={self.model_context_window}"]
             )
         command.extend(self._provider_config_overrides())
         if schema_path is not None:
@@ -804,7 +817,10 @@ class CodexUpdateEngine(UpdateEngine):
         return env
 
     def _configured_path(self, value: str) -> str:
-        return str(Path(os.path.expandvars(value)).expanduser())
+        path = Path(os.path.expandvars(value)).expanduser()
+        if not path.is_absolute():
+            path = (self.repo_root / path).resolve()
+        return str(path)
 
     def _snapshot_baseline_files(self, paths: list[str]) -> dict[str, bytes | None]:
         snapshot: dict[str, bytes | None] = {}
