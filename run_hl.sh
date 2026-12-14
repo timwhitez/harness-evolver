@@ -414,10 +414,12 @@ fi
 
 # 6. Harbor CLI
 HARBOR_BIN=""
+HARBOR_FROM_PATH=0
 if [[ -x "$REPO_ROOT/.venv/bin/harbor" ]]; then
   HARBOR_BIN="$REPO_ROOT/.venv/bin/harbor"
 elif command -v harbor >/dev/null 2>&1; then
   HARBOR_BIN="$(command -v harbor)"
+  HARBOR_FROM_PATH=1
 else
   preflight_issue "Missing 'harbor' CLI (.venv/bin/harbor or PATH)"
 fi
@@ -444,7 +446,11 @@ if [[ -n "$HARBOR_BIN" ]]; then
   HARBOR_BIN_DIR="$(cd "$(dirname "$HARBOR_BIN")" && pwd)"
 fi
 if [[ -n "$HARBOR_BIN_DIR" && "$HARBOR_BIN_DIR" != "$PYTHON_BIN_DIR" ]]; then
-  prepend_path_dir "$HARBOR_BIN_DIR" 1
+  if [[ "$HARBOR_FROM_PATH" -eq 1 ]]; then
+    prepend_path_dir "$HARBOR_BIN_DIR" 0
+  else
+    prepend_path_dir "$HARBOR_BIN_DIR" 1
+  fi
 fi
 if [[ "$PYTHON_FROM_PATH" -eq 1 ]]; then
   prepend_path_dir "$PYTHON_BIN_DIR" 0
@@ -458,15 +464,13 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   preflight_issue "Docker daemon is not reachable"
 fi
 
-# Bounded build/test parallelism for nested Codex validation
+# Bounded build/test parallelism for nested Codex validation.
+# Do not auto-export HL_WORKER_RUST_BIN: leaving it unset allows
+# HLAgent._rust_worker_command() to use its content-addressed release cache
+# and rebuild automatically when Codex edits Rust Worker sources, while still
+# honoring any caller-exported HL_WORKER_RUST_BIN.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
-
-RELEASE_WORKER_BIN="$REPO_ROOT/crates/hl-worker-core/target/release/hl-worker-core"
-if [[ -z "${HL_WORKER_RUST_BIN:-}" && -x "$RELEASE_WORKER_BIN" ]]; then
-  export HL_WORKER_RUST_BIN="$RELEASE_WORKER_BIN"
-  log_info "Using prebuilt release Rust worker binary: $HL_WORKER_RUST_BIN"
-fi
 
 # Assemble scripts/run_campaign.py command
 CMD=(

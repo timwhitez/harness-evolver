@@ -119,11 +119,11 @@ clean_dir_preserving_gitkeep() {
     remove_entry "$entry"
   done < <(find "$dir" -mindepth 1 \( -type f -o -type l \) ! -name '.gitkeep' -print0)
 
-  # Remove remaining empty directories bottom-up (preserving $dir itself and any dir holding .gitkeep)
+  # Remove remaining empty directories bottom-up (preserving $dir itself and any dir holding .gitkeep or git-tracked files)
   local sub
   while IFS= read -r -d '' sub; do
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      if [[ -z "$(find "$sub" -name '.gitkeep' -print -quit)" ]]; then
+      if [[ -z "$(find "$sub" -name '.gitkeep' -print -quit)" ]] && ! is_git_tracked "${sub#"$REPO_ROOT"/}"; then
         echo "[dry-run] would remove dir: $sub"
       fi
     else

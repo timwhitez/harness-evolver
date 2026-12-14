@@ -1211,3 +1211,188 @@ roles:
         assert expected_absent_kind not in combined_output
 
 
+class TestRegressionSignalCleanup:
+    """Finding #33-2: regression_check.py signal handling and Harbor process cleanup."""
+
+    @pytest.mark.parametrize("task_concurrency", [1, 2])
+    def test_run_regression_snapshots_terminates_runner_and_resets_on_interrupt(
+        self, task_concurrency
+    ):
+        import threading
+        import time
+
+        from scripts.regression_check import _RegressionSignalInterrupt
+
+        snapshots = [
+            RegressionSnapshot(task_id="task-a", harness_version="0.1.0"),
+            RegressionSnapshot(task_id="task-b", harness_version="0.1.0"),
+        ]
+        events: list[str] = []
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        class TrackingRunner:
+            def run_task(self, *, task_id, **kwargs):
+                events.append(f"start:{task_id}")
+                if task_concurrency == 1:
+                    raise _RegressionSignalInterrupt(15, "SIGTERM")
+                started.set()
+                cancelled.wait(timeout=5.0)
+                events.append(f"exit:{task_id}")
+                raise RuntimeError("cancelled")
+
+            def terminate_active_processes(self):
+                events.append("terminate")
+                cancelled.set()
+                return 1
+
+            def reset_cancellation(self):
+                events.append("reset")
+
+        runner = TrackingRunner()
+        if task_concurrency == 1:
+            with pytest.raises(_RegressionSignalInterrupt):
+                _run_regression_snapshots(
+                    snapshots=snapshots,
+                    runner=runner,
+                    agent_config={},
+                    timeout_audit=None,
+                    jobs_dir="jobs",
+                    run_stamp=123,
+                    task_concurrency=1,
+                )
+        else:
+            import os
+            import signal
+
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def _raise_reg_interrupt(signum, _frame):
+                raise _RegressionSignalInterrupt(signum, signal.Signals(signum).name)
+
+            def _send_signal():
+                assert started.wait(timeout=5.0)
+                time.sleep(0.05)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            signal.signal(signal.SIGTERM, _raise_reg_interrupt)
+            sender = threading.Thread(target=_send_signal, daemon=True)
+            sender.start()
+            try:
+                with pytest.raises(_RegressionSignalInterrupt):
+                    _run_regression_snapshots(
+                        snapshots=snapshots,
+                        runner=runner,
+                        agent_config={},
+                        timeout_audit=None,
+                        jobs_dir="jobs",
+                        run_stamp=123,
+                        task_concurrency=2,
+                    )
+            finally:
+                signal.signal(signal.SIGTERM, orig_sigterm)
+                sender.join(timeout=2)
+
+        assert "terminate" in events
+        assert "reset" in events
+        # reset must happen strictly after terminate (and after workers exit in concurrent mode)
+        assert events.index("terminate") < events.index("reset")
+        if task_concurrency == 2:
+            for item in ("exit:task-a", "exit:task-b"):
+                if item in events:
+                    assert events.index(item) < events.index("reset")
+
+    @pytest.mark.parametrize("sig_name", ["SIGTERM", "SIGINT"])
+    def test_main_restores_signal_handlers_and_exits_128_plus_signum(
+        self, tmp_path, monkeypatch, capsys, sig_name
+    ):
+        import os
+        import signal
+        from scripts import regression_check as regression_check_module
+
+        sig = getattr(signal, sig_name)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigint = signal.getsignal(signal.SIGINT)
+
+        memory_path = tmp_path / "trials"
+        memory = FileSystemMemory(base_path=str(memory_path))
+        models_path = tmp_path / "models.yaml"
+        models_path.write_text(
+            """
+roles:
+  worker:
+    provider: openai_compatible
+    base_url: http://127.0.0.1:8000/v1
+    api_key_env: TEST_API_KEY
+    model: test-model
+    reasoning:
+      effort: none
+"""
+        )
+        scope = model_scope_from_config(
+            {
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "model": "test-model",
+                "reasoning_effort": "none",
+                "max_output_tokens": None,
+            }
+        )
+        memory.save_regression(
+            "task-sig",
+            RegressionSnapshot(
+                task_id="task-sig",
+                harness_version="0.1.0",
+                validation_status="stable",
+                model_scope=scope,
+            ),
+        )
+
+        terminated = []
+
+        class InterruptingRunner:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def build_command(self, *args, **kwargs):
+                return object()
+
+            def run_task(self, **kwargs):
+                os.kill(os.getpid(), sig)
+                raise AssertionError(f"{sig_name} should have interrupted run_task")
+
+            def terminate_active_processes(self):
+                terminated.append("terminate")
+                return 1
+
+            def reset_cancellation(self):
+                terminated.append("reset")
+
+        monkeypatch.setattr("bench.harbor.HarborRunner", InterruptingRunner)
+        monkeypatch.setenv("TEST_API_KEY", "test-secret")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "regression_check.py",
+                "--memory-path",
+                str(memory_path),
+                "--models-config",
+                str(models_path),
+                "--lane",
+                "smoke",
+            ],
+        )
+
+        exit_code = regression_check_module.main()
+        captured = capsys.readouterr()
+
+        assert exit_code == 128 + int(sig)
+        assert f"signal {sig_name}" in captured.err
+        assert "terminate" in terminated
+        assert "reset" in terminated
+        assert signal.getsignal(signal.SIGTERM) == orig_sigterm
+        assert signal.getsignal(signal.SIGINT) == orig_sigint
+
+
+

@@ -882,7 +882,8 @@ def test_run_hl_sh_dry_run_all_three_modes_and_resource_guardrails(tmp_path):
     assert "root filesystem /" in disk_blocked.stderr
 
 
-def test_run_hl_sh_exports_bounded_rust_env_and_release_worker_bin(tmp_path):
+def test_run_hl_sh_exports_bounded_rust_env_without_pinning_worker_bin(tmp_path):
+    """Finding #33-1: run_hl.sh must not auto-export HL_WORKER_RUST_BIN, while preserving explicit overrides."""
     # Isolated fake repo root containing a fake python probe and fake release worker binary
     fake_repo = tmp_path / "repo"
     (fake_repo / "config").mkdir(parents=True)
@@ -897,8 +898,10 @@ def test_run_hl_sh_exports_bounded_rust_env_and_release_worker_bin(tmp_path):
     probe_py = fake_repo / "probe_py.sh"
     probe_py.write_text(
         "#!/usr/bin/env bash\n"
-        'printf \'{"CARGO_BUILD_JOBS":"%s","RUST_TEST_THREADS":"%s","HL_WORKER_RUST_BIN":"%s"}\\n\' '
-        '"${CARGO_BUILD_JOBS:-}" "${RUST_TEST_THREADS:-}" "${HL_WORKER_RUST_BIN:-}"\n'
+        'bin_set="false"\n'
+        'if [[ "${HL_WORKER_RUST_BIN+set}" == "set" ]]; then bin_set="true"; fi\n'
+        'printf \'{"CARGO_BUILD_JOBS":"%s","RUST_TEST_THREADS":"%s","HL_WORKER_RUST_BIN":"%s","HL_WORKER_RUST_BIN_SET":%s}\\n\' '
+        '"${CARGO_BUILD_JOBS:-}" "${RUST_TEST_THREADS:-}" "${HL_WORKER_RUST_BIN:-}" "$bin_set"\n'
     )
     probe_py.chmod(0o755)
 
@@ -920,7 +923,27 @@ def test_run_hl_sh_exports_bounded_rust_env_and_release_worker_bin(tmp_path):
     exported = json.loads(proc.stdout)
     assert exported["CARGO_BUILD_JOBS"] == "4"
     assert exported["RUST_TEST_THREADS"] == "4"
-    assert exported["HL_WORKER_RUST_BIN"] == str(release_bin)
+    assert exported["HL_WORKER_RUST_BIN_SET"] is False
+    assert exported["HL_WORKER_RUST_BIN"] == ""
+    assert "Using prebuilt release Rust worker binary" not in proc.stderr
+
+    # Explicit caller-supplied HL_WORKER_RUST_BIN must be preserved unchanged
+    custom_bin = tmp_path / "custom-worker-bin"
+    custom_bin.write_text("#!/bin/sh\nexit 0\n")
+    custom_bin.chmod(0o755)
+    env_explicit = env.copy()
+    env_explicit["HL_WORKER_RUST_BIN"] = str(custom_bin)
+    proc_explicit = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env_explicit,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    exported_explicit = json.loads(proc_explicit.stdout)
+    assert exported_explicit["HL_WORKER_RUST_BIN_SET"] is True
+    assert exported_explicit["HL_WORKER_RUST_BIN"] == str(custom_bin)
 
 
 # ---------------------------------------------------------------------------
@@ -1973,3 +1996,363 @@ def test_run_campaign_concurrent_j2_sigterm_terminates_harbor_trees_and_exits_14
             except ProcessLookupError:
                 pass
             proc.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for deploy review round 3 findings (#33)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("task_concurrency", [1, 2])
+def test_regression_check_sigterm_terminates_harbor_child_process_groups(
+    tmp_path, task_concurrency
+):
+    """Finding #33-2: SIGTERM to regression_check.py must terminate start_new_session Harbor children."""
+    import time
+
+    from hl.memory import FileSystemMemory
+    from hl.model_scope import model_scope_from_config
+    from hl.types import RegressionSnapshot
+
+    models_path = tmp_path / "models.yaml"
+    _write_minimal_models_yaml(models_path)
+    env_path = tmp_path / ".env"
+    env_path.write_text("TEST_API_KEY=dummy-test-value\n")
+    dataset_dir = _write_task_catalog(tmp_path, count=2)
+    memory_path = tmp_path / "trials"
+    memory = FileSystemMemory(base_path=str(memory_path))
+    scope = model_scope_from_config(
+        {
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:8000/v1",
+            "model": "test-model",
+            "reasoning_effort": "none",
+            "max_output_tokens": None,
+        }
+    )
+    for task_id in ("task-01", "task-02"):
+        memory.save_regression(
+            task_id,
+            RegressionSnapshot(
+                task_id=task_id,
+                harness_version="0.1.0",
+                validation_status="stable",
+                model_scope=scope,
+            ),
+        )
+
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_harbor = fake_bin / "harbor"
+    fake_harbor.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "task = argv[argv.index('--include-task-name') + 1]\n"
+        f"pid_dir = Path({str(pid_dir)!r})\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "(pid_dir / f'{task}.pid').write_text(f'{os.getpid()} {gc.pid} {os.getpgid(0)}')\n"
+        "time.sleep(60)\n"
+    )
+    fake_harbor.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "scripts/regression_check.py",
+            "--path",
+            str(dataset_dir),
+            "--memory-path",
+            str(memory_path),
+            "--jobs-dir",
+            str(tmp_path / "jobs"),
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--lane",
+            "smoke",
+            "--task-concurrency",
+            str(task_concurrency),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    started_pid_files: list[Path] = []
+    try:
+        expected_tasks = ["task-01"] if task_concurrency == 1 else ["task-01", "task-02"]
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if all((pid_dir / f"{task}.pid").exists() for task in expected_tasks):
+                break
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                pytest.fail(
+                    f"regression_check.py exited early rc={proc.returncode}: out={out!r} err={err!r}"
+                )
+            time.sleep(0.05)
+        for task in expected_tasks:
+            pf = pid_dir / f"{task}.pid"
+            assert pf.exists(), f"fake harbor did not start for {task}"
+            started_pid_files.append(pf)
+
+        started_stop = time.monotonic()
+        os.killpg(proc.pid, signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=15)
+        stop_elapsed = time.monotonic() - started_stop
+
+        assert proc.returncode == 128 + signal.SIGTERM, (
+            f"rc={proc.returncode}, out={stdout!r}, err={stderr!r}"
+        )
+        assert stop_elapsed < 10.0, f"SIGTERM shutdown blocked for {stop_elapsed:.2f}s"
+
+        for pf in started_pid_files:
+            harbor_pid, grandchild_pid, harbor_pgid = map(int, pf.read_text().split())
+            # Harbor runs in its own session/process group distinct from regression_check.py
+            assert harbor_pgid != proc.pid
+            _wait_pid_dead(harbor_pid)
+            _wait_pid_dead(grandchild_pid)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+        for pf in list(pid_dir.glob("*.pid")):
+            parts = pf.read_text().split()
+            if len(parts) >= 3:
+                try:
+                    os.killpg(int(parts[2]), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def test_run_campaign_terminate_process_tree_waits_after_sigkill_and_closes_streams():
+    """Finding #33-2 polish: _terminate_process_tree reaps after SIGKILL and closes stdout/stderr."""
+    import time
+
+    ready_file_code = (
+        "import signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('ready', flush=True); "
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", ready_file_code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+        assert proc.stdout.readline().strip() == "ready"
+
+        orig_wait = proc.wait
+        wait_timeouts: list[float | None] = []
+
+        def fast_timeout_first_wait(timeout=None):
+            wait_timeouts.append(timeout)
+            if len(wait_timeouts) == 1 and timeout == 10:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            return orig_wait(timeout=timeout)
+
+        proc.wait = fast_timeout_first_wait  # type: ignore[method-assign]
+        started = time.monotonic()
+        run_campaign._terminate_process_tree(proc)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 5.0
+        assert wait_timeouts == [10, 5]
+        assert proc.poll() == -signal.SIGKILL
+        assert proc.stdout.closed is True
+        assert proc.stderr.closed is True
+        _wait_pid_dead(proc.pid)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+
+
+def test_cleanup_hl_sh_dry_run_does_not_claim_removal_of_dirs_with_tracked_files(tmp_path):
+    """Finding #33-3: cleanup_hl.sh --dry-run must not print 'would remove dir' for dirs holding git-tracked files."""
+    script = REPO_ROOT / "cleanup_hl.sh"
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+
+    tracked_direct = tmp_path / "trials" / "runs" / "saved" / "README.md"
+    tracked_direct.parent.mkdir(parents=True)
+    tracked_direct.write_text("keep me\n")
+
+    tracked_nested = tmp_path / "trials" / "runs" / "deep" / "nested" / "keep.txt"
+    tracked_nested.parent.mkdir(parents=True)
+    tracked_nested.write_text("keep nested\n")
+
+    subprocess.run(
+        [
+            "git",
+            "add",
+            "trials/runs/saved/README.md",
+            "trials/runs/deep/nested/keep.txt",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "track files under trials/runs"], cwd=tmp_path, check=True)
+
+    untracked_sibling = tmp_path / "trials" / "runs" / "saved" / "scratch" / "junk.json"
+    untracked_sibling.parent.mkdir(parents=True)
+    untracked_sibling.write_text("{}\n")
+
+    untracked_dir = tmp_path / "trials" / "runs" / "ephemeral" / "result.json"
+    untracked_dir.parent.mkdir(parents=True)
+    untracked_dir.write_text("{}\n")
+
+    env = os.environ.copy()
+    env["HL_REPO_ROOT"] = str(tmp_path)
+    env["HL_PYTHON"] = sys.executable
+
+    dry = subprocess.run(
+        [str(script), "--dry-run", "--skip-docker"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"[cleanup_hl] preserving git-tracked file: {tracked_direct}" in dry.stdout
+    assert f"[cleanup_hl] preserving git-tracked file: {tracked_nested}" in dry.stdout
+    assert f"[dry-run] would remove dir: {tmp_path / 'trials' / 'runs' / 'saved'}\n" not in dry.stdout
+    assert f"[dry-run] would remove dir: {tmp_path / 'trials' / 'runs' / 'deep'}\n" not in dry.stdout
+    assert f"[dry-run] would remove dir: {tmp_path / 'trials' / 'runs' / 'deep' / 'nested'}\n" not in dry.stdout
+    assert f"[dry-run] would remove dir: {tmp_path / 'trials' / 'runs' / 'saved' / 'scratch'}" in dry.stdout
+    assert f"[dry-run] would remove dir: {tmp_path / 'trials' / 'runs' / 'ephemeral'}" in dry.stdout
+
+    # Verify live execution matches the dry-run prediction 1-to-1
+    live = subprocess.run(
+        [str(script), "--skip-docker"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert live.returncode == 0
+    assert tracked_direct.exists()
+    assert tracked_nested.exists()
+    assert not (tmp_path / "trials" / "runs" / "saved" / "scratch").exists()
+    assert not (tmp_path / "trials" / "runs" / "ephemeral").exists()
+
+
+def test_run_hl_sh_does_not_hoist_harbor_dir_when_resolved_from_path(tmp_path):
+    """Finding #33-4: run_hl.sh must keep HARBOR_BIN_DIR in place (force_front=0) when harbor comes from PATH."""
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "config" / "models.yaml").write_text("roles: {}\n")
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "scripts" / "run_campaign.py").write_text(
+        "import json, os, shutil\n"
+        "print(json.dumps({\n"
+        "    'path_entries': os.environ.get('PATH', '').split(':'),\n"
+        "    'which_harbor': shutil.which('harbor'),\n"
+        "    'which_tool': shutil.which('custom_override_tool'),\n"
+        "}))\n"
+    )
+
+    py_bin = tmp_path / "py_bin"
+    py_bin.mkdir()
+    py_wrapper = py_bin / "python"
+    py_wrapper.write_text(f"#!/usr/bin/env bash\nexec {sys.executable} \"$@\"\n")
+    py_wrapper.chmod(0o755)
+
+    override_bin = tmp_path / "override_bin"
+    override_bin.mkdir()
+    override_tool = override_bin / "custom_override_tool"
+    override_tool.write_text("#!/bin/sh\nexit 0\n")
+    override_tool.chmod(0o755)
+
+    system_bin = tmp_path / "system_bin"
+    system_bin.mkdir()
+    path_harbor = system_bin / "harbor"
+    path_harbor.write_text("#!/bin/sh\nexit 0\n")
+    path_harbor.chmod(0o755)
+    shadowed_tool = system_bin / "custom_override_tool"
+    shadowed_tool.write_text("#!/bin/sh\nexit 0\n")
+    shadowed_tool.chmod(0o755)
+
+    env = os.environ.copy()
+    env["HL_REPO_ROOT"] = str(fake_repo)
+    env["HL_PYTHON"] = str(py_wrapper)
+    env["PATH"] = f"{override_bin}:{system_bin}:/usr/local/bin:/usr/bin:/bin"
+
+    proc = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(proc.stdout)
+    entries = info["path_entries"]
+    assert info["which_harbor"] == str(path_harbor)
+    assert info["which_tool"] == str(override_tool)
+    assert entries.index(str(override_bin)) < entries.index(str(system_bin))
+
+    # Also verify when BOTH python3 and harbor come from PATH (no HL_PYTHON, no .venv)
+    env_from_path = os.environ.copy()
+    env_from_path.pop("HL_PYTHON", None)
+    env_from_path["HL_REPO_ROOT"] = str(fake_repo)
+    env_from_path["PATH"] = f"{override_bin}:{system_bin}:/usr/local/bin:/usr/bin:/bin"
+    proc_path = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env_from_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info_path = json.loads(proc_path.stdout)
+    entries_path = info_path["path_entries"]
+    assert info_path["which_harbor"] == str(path_harbor)
+    assert info_path["which_tool"] == str(override_tool)
+    assert entries_path.index(str(override_bin)) < entries_path.index(str(system_bin))
+
+    # Contrast: when .venv/bin/harbor exists, .venv/bin IS hoisted ahead of override_bin
+    venv_bin = fake_repo / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_harbor = venv_bin / "harbor"
+    venv_harbor.write_text("#!/bin/sh\nexit 0\n")
+    venv_harbor.chmod(0o755)
+
+    proc_venv = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info_venv = json.loads(proc_venv.stdout)
+    entries_venv = info_venv["path_entries"]
+    assert info_venv["which_harbor"] == str(venv_harbor)
+    assert entries_venv.index(str(venv_bin)) < entries_venv.index(str(override_bin))
+

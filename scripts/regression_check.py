@@ -7,10 +7,12 @@ import argparse
 import json
 import math
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +26,27 @@ from scripts.run_trial import (  # noqa: E402
     add_docker_resource_args,
     validate_docker_concurrency_budget,
 )
+
+
+class _RegressionSignalInterrupt(BaseException):
+    """Raised by SIGINT/SIGTERM handler to clean up active Harbor process trees."""
+
+    def __init__(self, signum: int, sig_name: str) -> None:
+        self.signum = signum
+        self.sig_name = sig_name
+        super().__init__(f"external cancellation (signal {sig_name})")
+
+
+def _terminate_runner_processes(runner: Any) -> None:
+    terminate = getattr(runner, "terminate_active_processes", None)
+    if callable(terminate):
+        terminate()
+
+
+def _reset_runner_cancellation(runner: Any) -> None:
+    reset = getattr(runner, "reset_cancellation", None)
+    if callable(reset):
+        reset()
 
 
 def main() -> int:
@@ -303,44 +326,213 @@ def main() -> int:
     ]
     snapshots = _select_regression_snapshots(snapshots, args)
 
-    if not snapshots:
-        if args.dry_run:
-            if skipped_snapshots:
-                print(
-                    json.dumps(
-                        {
-                            "lane": args.lane,
-                            "snapshot_status": args.snapshot_status,
-                            "model_scope": model_scope,
-                            "cap_audit_only": args.cap,
-                            "regression_selection_cap_stop_condition": False,
-                            "regression_snapshot_count_stop_condition": False,
-                            "task_concurrency": args.task_concurrency,
-                            "docker_concurrency_budget": docker_concurrency_budget,
-                            "matched_snapshots": 0,
-                            "commands": [],
-                            "skipped_snapshots": [
-                                {
-                                    "task_id": snapshot.task_id,
-                                    "validation_status": snapshot.validation_status,
-                                    "invalidation_reason": snapshot.invalidation_reason,
-                                    "model_scope": snapshot.model_scope,
-                                }
-                                for snapshot in skipped_snapshots
-                            ],
-                            "project_test_command": (
-                                args.project_test_command if args.lane == "full" else None
-                            ),
-                        },
-                        indent=2,
+    runner: Any = None
+    previous_signal_handlers: dict[int, Any] = {}
+    if not args.dry_run and threading.current_thread() is threading.main_thread():
+        def _handle_regression_signal(signum: int, _frame: Any) -> None:
+            sig_name = signal.Signals(signum).name
+            for sig, prev in list(previous_signal_handlers.items()):
+                signal.signal(sig, prev)
+            previous_signal_handlers.clear()
+            raise _RegressionSignalInterrupt(signum, sig_name)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous_signal_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_regression_signal)
+
+    try:
+        if not snapshots:
+            if args.dry_run:
+                if skipped_snapshots:
+                    print(
+                        json.dumps(
+                            {
+                                "lane": args.lane,
+                                "snapshot_status": args.snapshot_status,
+                                "model_scope": model_scope,
+                                "cap_audit_only": args.cap,
+                                "regression_selection_cap_stop_condition": False,
+                                "regression_snapshot_count_stop_condition": False,
+                                "task_concurrency": args.task_concurrency,
+                                "docker_concurrency_budget": docker_concurrency_budget,
+                                "matched_snapshots": 0,
+                                "commands": [],
+                                "skipped_snapshots": [
+                                    {
+                                        "task_id": snapshot.task_id,
+                                        "validation_status": snapshot.validation_status,
+                                        "invalidation_reason": snapshot.invalidation_reason,
+                                        "model_scope": snapshot.model_scope,
+                                    }
+                                    for snapshot in skipped_snapshots
+                                ],
+                                "project_test_command": (
+                                    args.project_test_command if args.lane == "full" else None
+                                ),
+                            },
+                            indent=2,
+                        )
                     )
-                )
-            else:
-                print("No regression snapshots found.")
+                else:
+                    print("No regression snapshots found.")
+                return 0
+
+            project_tests_ran = False
+            project_tests_passed: bool | None = None
+            if args.lane == "full":
+                project_tests_ran = True
+                completed = subprocess.run(shlex.split(args.project_test_command))
+                project_tests_passed = completed.returncode == 0
+                if completed.returncode != 0:
+                    _write_regression_receipt(
+                        args.receipt_path,
+                        lane=args.lane,
+                        model_scope=model_scope,
+                        snapshot_status=args.snapshot_status,
+                        matched_snapshots=0,
+                        snapshots_verified=False,
+                        no_comparable_snapshots=True,
+                        project_tests_ran=True,
+                        project_tests_passed=False,
+                        returncode=completed.returncode,
+                    )
+                    print(f"Project test command failed: {args.project_test_command}")
+                    return completed.returncode
+
+            _write_regression_receipt(
+                args.receipt_path,
+                lane=args.lane,
+                model_scope=model_scope,
+                snapshot_status=args.snapshot_status,
+                matched_snapshots=0,
+                snapshots_verified=False,
+                no_comparable_snapshots=True,
+                project_tests_ran=project_tests_ran,
+                project_tests_passed=project_tests_passed,
+                returncode=0,
+            )
+            print("No regression snapshots found.")
             return 0
 
+        runner = HarborRunner(dataset_path=args.path, jobs_dir=Path(args.jobs_dir))
+        run_stamp = int(time.time())
+        commands = [
+            runner.build_command(
+                snapshot.task_id,
+                agent_config,
+                job_name=_regression_job_name(snapshot.task_id, run_stamp),
+                jobs_dir=args.jobs_dir,
+            )
+            for snapshot in snapshots
+        ]
+
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "lane": args.lane,
+                        "snapshot_status": args.snapshot_status,
+                        "model_scope": model_scope,
+                        "commands": [cmd.shell_command() for cmd in commands],
+                        "selection_policy": args.selection_policy,
+                        "cap_audit_only": args.cap,
+                        "regression_selection_cap_stop_condition": False,
+                        "regression_snapshot_count_stop_condition": False,
+                        "task_concurrency": args.task_concurrency,
+                        "docker_concurrency_budget": docker_concurrency_budget,
+                        "selected_snapshots": [
+                            {
+                                "task_id": snapshot.task_id,
+                                "regression_runs": snapshot.regression_runs,
+                                "regression_failures": snapshot.regression_failures,
+                                "regression_transient_failures": (
+                                    snapshot.regression_transient_failures
+                                ),
+                                "last_regression_wall_time_seconds": (
+                                    snapshot.last_regression_wall_time_seconds
+                                ),
+                                "regression_cooldown_until": (
+                                    snapshot.regression_cooldown_until.isoformat()
+                                    if snapshot.regression_cooldown_until
+                                    else None
+                                ),
+                            }
+                            for snapshot in snapshots
+                        ],
+                        "skipped_snapshots": [
+                            {
+                                "task_id": snapshot.task_id,
+                                "validation_status": snapshot.validation_status,
+                                "invalidation_reason": snapshot.invalidation_reason,
+                                "model_scope": snapshot.model_scope,
+                            }
+                            for snapshot in skipped_snapshots
+                        ],
+                        "project_test_command": (
+                            args.project_test_command if args.lane == "full" else None
+                        ),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        _require_worker_api_key(agent_config, parser)
+
+        failed: list[tuple[str, Any]] = []
+        for snapshot, result in _run_regression_snapshots(
+            snapshots=snapshots,
+            runner=runner,
+            agent_config=agent_config,
+            timeout_audit=args.timeout,
+            jobs_dir=args.jobs_dir,
+            run_stamp=run_stamp,
+            task_concurrency=args.task_concurrency,
+        ):
+            if isinstance(getattr(result, "metadata", None), dict):
+                result.metadata["regression_check"] = True
+                result.metadata["regression_lane"] = args.lane
+            memory.record_trial(result)
+            if hasattr(memory, "record_regression_run"):
+                memory.record_regression_run(
+                    snapshot.task_id,
+                    result,
+                    model_scope=model_scope,
+                    dataset_path=args.path,
+                    task_resolver=task_resolver,
+                )
+            validation = memory.diagnose_snapshot_validation(
+                snapshot,
+                result,
+                dataset_path=args.path,
+                task_resolver=task_resolver,
+                expected_model_scope=model_scope,
+            )
+            if not validation.passed:
+                failed.append((snapshot.task_id, validation))
+
+        if failed:
+            _write_regression_receipt(
+                args.receipt_path,
+                lane=args.lane,
+                model_scope=model_scope,
+                snapshot_status=args.snapshot_status,
+                matched_snapshots=len(snapshots),
+                snapshots_verified=False,
+                no_comparable_snapshots=False,
+                project_tests_ran=False,
+                project_tests_passed=None,
+                returncode=1,
+            )
+            print("Regressions detected:")
+            for task_id, validation in failed:
+                kind = validation.failure_kind or "snapshot_validation_failed"
+                detail = "; ".join(validation.reasons)
+                print(f"- {task_id} [{kind}]: {detail}")
+            return 1
+
         project_tests_ran = False
-        project_tests_passed: bool | None = None
+        project_tests_passed = None
         if args.lane == "full":
             project_tests_ran = True
             completed = subprocess.run(shlex.split(args.project_test_command))
@@ -351,9 +543,9 @@ def main() -> int:
                     lane=args.lane,
                     model_scope=model_scope,
                     snapshot_status=args.snapshot_status,
-                    matched_snapshots=0,
-                    snapshots_verified=False,
-                    no_comparable_snapshots=True,
+                    matched_snapshots=len(snapshots),
+                    snapshots_verified=True,
+                    no_comparable_snapshots=False,
                     project_tests_ran=True,
                     project_tests_passed=False,
                     returncode=completed.returncode,
@@ -366,169 +558,33 @@ def main() -> int:
             lane=args.lane,
             model_scope=model_scope,
             snapshot_status=args.snapshot_status,
-            matched_snapshots=0,
-            snapshots_verified=False,
-            no_comparable_snapshots=True,
+            matched_snapshots=len(snapshots),
+            snapshots_verified=True,
+            no_comparable_snapshots=False,
             project_tests_ran=project_tests_ran,
             project_tests_passed=project_tests_passed,
             returncode=0,
         )
-        print("No regression snapshots found.")
+        print(f"Regression lane {args.lane} passed for {len(snapshots)} snapshot(s).")
         return 0
-
-    runner = HarborRunner(dataset_path=args.path, jobs_dir=Path(args.jobs_dir))
-    run_stamp = int(time.time())
-    commands = [
-        runner.build_command(
-            snapshot.task_id,
-            agent_config,
-            job_name=_regression_job_name(snapshot.task_id, run_stamp),
-            jobs_dir=args.jobs_dir,
-        )
-        for snapshot in snapshots
-    ]
-
-    if args.dry_run:
+    except _RegressionSignalInterrupt as exc:
+        if runner is not None:
+            _terminate_runner_processes(runner)
+            _reset_runner_cancellation(runner)
         print(
-            json.dumps(
-                {
-                    "lane": args.lane,
-                    "snapshot_status": args.snapshot_status,
-                    "model_scope": model_scope,
-                    "commands": [cmd.shell_command() for cmd in commands],
-                    "selection_policy": args.selection_policy,
-                    "cap_audit_only": args.cap,
-                    "regression_selection_cap_stop_condition": False,
-                    "regression_snapshot_count_stop_condition": False,
-                    "task_concurrency": args.task_concurrency,
-                    "docker_concurrency_budget": docker_concurrency_budget,
-                    "selected_snapshots": [
-                        {
-                            "task_id": snapshot.task_id,
-                            "regression_runs": snapshot.regression_runs,
-                            "regression_failures": snapshot.regression_failures,
-                            "regression_transient_failures": (
-                                snapshot.regression_transient_failures
-                            ),
-                            "last_regression_wall_time_seconds": (
-                                snapshot.last_regression_wall_time_seconds
-                            ),
-                            "regression_cooldown_until": (
-                                snapshot.regression_cooldown_until.isoformat()
-                                if snapshot.regression_cooldown_until
-                                else None
-                            ),
-                        }
-                        for snapshot in snapshots
-                    ],
-                    "skipped_snapshots": [
-                        {
-                            "task_id": snapshot.task_id,
-                            "validation_status": snapshot.validation_status,
-                            "invalidation_reason": snapshot.invalidation_reason,
-                            "model_scope": snapshot.model_scope,
-                        }
-                        for snapshot in skipped_snapshots
-                    ],
-                    "project_test_command": (
-                        args.project_test_command if args.lane == "full" else None
-                    ),
-                },
-                indent=2,
-            )
+            f"Regression check interrupted by external cancellation (signal {exc.sig_name}).",
+            file=sys.stderr,
         )
-        return 0
-
-    _require_worker_api_key(agent_config, parser)
-
-    failed: list[tuple[str, Any]] = []
-    for snapshot, result in _run_regression_snapshots(
-        snapshots=snapshots,
-        runner=runner,
-        agent_config=agent_config,
-        timeout_audit=args.timeout,
-        jobs_dir=args.jobs_dir,
-        run_stamp=run_stamp,
-        task_concurrency=args.task_concurrency,
-    ):
-        if isinstance(getattr(result, "metadata", None), dict):
-            result.metadata["regression_check"] = True
-            result.metadata["regression_lane"] = args.lane
-        memory.record_trial(result)
-        if hasattr(memory, "record_regression_run"):
-            memory.record_regression_run(
-                snapshot.task_id,
-                result,
-                model_scope=model_scope,
-                dataset_path=args.path,
-                task_resolver=task_resolver,
-            )
-        validation = memory.diagnose_snapshot_validation(
-            snapshot,
-            result,
-            dataset_path=args.path,
-            task_resolver=task_resolver,
-            expected_model_scope=model_scope,
-        )
-        if not validation.passed:
-            failed.append((snapshot.task_id, validation))
-
-    if failed:
-        _write_regression_receipt(
-            args.receipt_path,
-            lane=args.lane,
-            model_scope=model_scope,
-            snapshot_status=args.snapshot_status,
-            matched_snapshots=len(snapshots),
-            snapshots_verified=False,
-            no_comparable_snapshots=False,
-            project_tests_ran=False,
-            project_tests_passed=None,
-            returncode=1,
-        )
-        print("Regressions detected:")
-        for task_id, validation in failed:
-            kind = validation.failure_kind or "snapshot_validation_failed"
-            detail = "; ".join(validation.reasons)
-            print(f"- {task_id} [{kind}]: {detail}")
-        return 1
-
-    project_tests_ran = False
-    project_tests_passed = None
-    if args.lane == "full":
-        project_tests_ran = True
-        completed = subprocess.run(shlex.split(args.project_test_command))
-        project_tests_passed = completed.returncode == 0
-        if completed.returncode != 0:
-            _write_regression_receipt(
-                args.receipt_path,
-                lane=args.lane,
-                model_scope=model_scope,
-                snapshot_status=args.snapshot_status,
-                matched_snapshots=len(snapshots),
-                snapshots_verified=True,
-                no_comparable_snapshots=False,
-                project_tests_ran=True,
-                project_tests_passed=False,
-                returncode=completed.returncode,
-            )
-            print(f"Project test command failed: {args.project_test_command}")
-            return completed.returncode
-
-    _write_regression_receipt(
-        args.receipt_path,
-        lane=args.lane,
-        model_scope=model_scope,
-        snapshot_status=args.snapshot_status,
-        matched_snapshots=len(snapshots),
-        snapshots_verified=True,
-        no_comparable_snapshots=False,
-        project_tests_ran=project_tests_ran,
-        project_tests_passed=project_tests_passed,
-        returncode=0,
-    )
-    print(f"Regression lane {args.lane} passed for {len(snapshots)} snapshot(s).")
-    return 0
+        return 128 + exc.signum
+    except BaseException:
+        if runner is not None:
+            _terminate_runner_processes(runner)
+            _reset_runner_cancellation(runner)
+        raise
+    finally:
+        for sig, prev_handler in list(previous_signal_handlers.items()):
+            signal.signal(sig, prev_handler)
+        previous_signal_handlers.clear()
 
 
 def _write_regression_receipt(
@@ -638,37 +694,79 @@ def _run_regression_snapshots(
     if task_concurrency <= 0:
         raise SystemExit("--task-concurrency must be positive")
     if task_concurrency <= 1 or len(snapshots) <= 1:
-        return [
-            (
-                snapshot,
-                runner.run_task(
+        results_seq: list[tuple["RegressionSnapshot", Any]] = []
+        try:
+            for snapshot in snapshots:
+                results_seq.append(
+                    (
+                        snapshot,
+                        runner.run_task(
+                            task_id=snapshot.task_id,
+                            agent_config=agent_config,
+                            timeout_audit=timeout_audit,
+                            job_name=_regression_job_name(snapshot.task_id, run_stamp),
+                            jobs_dir=jobs_dir,
+                        ),
+                    )
+                )
+        except BaseException:
+            _terminate_runner_processes(runner)
+            _reset_runner_cancellation(runner)
+            raise
+        return results_seq
+
+    results: list[tuple["RegressionSnapshot", Any] | None] = [None] * len(snapshots)
+    max_workers = min(task_concurrency, len(snapshots))
+
+    def drain_all_futures(futures: dict[Any, tuple[int, "RegressionSnapshot"]]) -> None:
+        for future in list(futures):
+            futures.pop(future, None)
+            future.cancel()
+            try:
+                future.result()
+            except Exception:
+                pass
+
+    next_index = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures: dict[Any, tuple[int, "RegressionSnapshot"]] = {}
+
+        def submit_next() -> None:
+            nonlocal next_index
+            if next_index >= len(snapshots):
+                return
+            index = next_index
+            snapshot = snapshots[index]
+            futures[
+                executor.submit(
+                    runner.run_task,
                     task_id=snapshot.task_id,
                     agent_config=agent_config,
                     timeout_audit=timeout_audit,
                     job_name=_regression_job_name(snapshot.task_id, run_stamp),
                     jobs_dir=jobs_dir,
-                ),
-            )
-            for snapshot in snapshots
-        ]
+                )
+            ] = (index, snapshot)
+            next_index += 1
 
-    results: list[tuple["RegressionSnapshot", Any] | None] = [None] * len(snapshots)
-    max_workers = min(task_concurrency, len(snapshots))
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(
-                runner.run_task,
-                task_id=snapshot.task_id,
-                agent_config=agent_config,
-                timeout_audit=timeout_audit,
-                job_name=_regression_job_name(snapshot.task_id, run_stamp),
-                jobs_dir=jobs_dir,
-            ): (index, snapshot)
-            for index, snapshot in enumerate(snapshots)
-        }
-        for future in as_completed(futures):
-            index, snapshot = futures[future]
-            results[index] = (snapshot, future.result())
+        try:
+            for _ in range(max_workers):
+                submit_next()
+
+            while futures:
+                done, _pending = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index, snapshot = futures.pop(future)
+                    results[index] = (snapshot, future.result())
+                while next_index < len(snapshots) and len(futures) < max_workers:
+                    submit_next()
+        except BaseException:
+            _terminate_runner_processes(runner)
+            try:
+                drain_all_futures(futures)
+            finally:
+                _reset_runner_cancellation(runner)
+            raise
     return [item for item in results if item is not None]
 
 
