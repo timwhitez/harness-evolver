@@ -345,6 +345,7 @@ check_memory_preflight
 
 # 1. Python / .venv
 PYTHON_BIN=""
+PYTHON_FROM_PATH=0
 if [[ -n "${HL_PYTHON:-}" ]]; then
   if [[ -x "$HL_PYTHON" ]]; then
     PYTHON_BIN="$HL_PYTHON"
@@ -358,8 +359,10 @@ else
   preflight_issue "Missing virtualenv Python at $REPO_ROOT/.venv/bin/python"
   if command -v python3 >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python3)"
+    PYTHON_FROM_PATH=1
   elif command -v python >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python)"
+    PYTHON_FROM_PATH=1
   else
     log_err "No python interpreter found"
     exit 1
@@ -368,8 +371,8 @@ fi
 
 # 2. Model config
 if [[ "$HAS_MODELS_CONFIG_OVERRIDE" -eq 0 ]]; then
-  if [[ -f "$REPO_ROOT/config/local.yaml" || -f "$REPO_ROOT/config/local.yml" ]]; then
-    log_info "Model config: using local override under config/"
+  if [[ -f "$REPO_ROOT/config/local.yaml" ]]; then
+    log_info "Model config: using config/local.yaml"
   elif [[ -f "$REPO_ROOT/config/models.yaml" ]]; then
     log_info "Model config: config/local.yaml not present; using config/models.yaml"
   else
@@ -418,6 +421,37 @@ elif command -v harbor >/dev/null 2>&1; then
 else
   preflight_issue "Missing 'harbor' CLI (.venv/bin/harbor or PATH)"
 fi
+
+# Ensure child processes (HarborRunner, regression_check.py pytest, etc.) resolve .venv/bin
+prepend_path_dir() {
+  local dir="$1"
+  local force_front="${2:-1}"
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  dir="$(cd "$dir" && pwd)"
+  if [[ "$force_front" -eq 0 ]]; then
+    case ":${PATH:-}:" in
+      *":$dir:"*) return 0 ;;
+    esac
+  fi
+  if [[ "${PATH:-}" != "$dir" && "${PATH:-}" != "$dir:"* ]]; then
+    PATH="$dir${PATH:+:$PATH}"
+  fi
+}
+
+PYTHON_BIN_DIR="$(cd "$(dirname "$PYTHON_BIN")" && pwd)"
+HARBOR_BIN_DIR=""
+if [[ -n "$HARBOR_BIN" ]]; then
+  HARBOR_BIN_DIR="$(cd "$(dirname "$HARBOR_BIN")" && pwd)"
+fi
+if [[ -n "$HARBOR_BIN_DIR" && "$HARBOR_BIN_DIR" != "$PYTHON_BIN_DIR" ]]; then
+  prepend_path_dir "$HARBOR_BIN_DIR" 1
+fi
+if [[ "$PYTHON_FROM_PATH" -eq 1 ]]; then
+  prepend_path_dir "$PYTHON_BIN_DIR" 0
+else
+  prepend_path_dir "$PYTHON_BIN_DIR" 1
+fi
+export PATH
 
 # 7. Docker daemon
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
@@ -508,8 +542,27 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 RUN_STARTED=0
+CHILD_PID=""
+TEE_PID=""
+LOG_FIFO_DIR=""
+SIGNAL_TRAPPED=0
+
 cleanup_on_exit() {
   local exit_code=$?
+  set +e
+  trap - INT TERM EXIT
+  exec 3>&- 2>/dev/null || true
+  if [[ -n "${CHILD_PID:-}" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    while kill -0 "$CHILD_PID" 2>/dev/null; do
+      wait "$CHILD_PID" 2>/dev/null || break
+    done
+  fi
+  if [[ -n "${TEE_PID:-}" ]]; then
+    wait "$TEE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${LOG_FIFO_DIR:-}" && -d "$LOG_FIFO_DIR" ]]; then
+    rm -rf -- "$LOG_FIFO_DIR" 2>/dev/null || true
+  fi
   if [[ "$RUN_STARTED" -eq 1 && -n "${PYTHON_BIN:-}" && -f "$REPO_ROOT/scripts/docker_cleanup.py" ]]; then
     log_info "Running post-exit HL-only Docker container cleanup..."
     "$PYTHON_BIN" "$REPO_ROOT/scripts/docker_cleanup.py" --mode containers --execute >&2 || true
@@ -523,10 +576,53 @@ mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/${CAMPAIGN_ID}.log"
 log_info "Logging campaign output to $LOG_FILE"
 
+LOG_FIFO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/run_hl_fifo.XXXXXX")"
+LOG_FIFO="$LOG_FIFO_DIR/campaign.fifo"
+mkfifo "$LOG_FIFO"
+
+# Isolate tee from INT/TERM so the log pipe stays open while run_campaign.py
+# flushes state and writes its final JSON report on shutdown.
+(trap '' INT TERM; exec tee -i -a "$LOG_FILE" <"$LOG_FIFO") &
+TEE_PID=$!
+exec 3>"$LOG_FIFO"
+
+forward_signal() {
+  local sig_name="$1"
+  local sig_num="$2"
+  SIGNAL_TRAPPED=1
+  if [[ -n "${CHILD_PID:-}" ]]; then
+    kill "-$sig_name" "$CHILD_PID" 2>/dev/null || true
+  else
+    exit $((128 + sig_num))
+  fi
+}
+trap 'forward_signal INT 2' INT
+trap 'forward_signal TERM 15' TERM
+
+# Launch run_campaign.py in its own process group so background execution
+# preserves default SIGINT disposition and process-group signals (Ctrl-C /
+# kill -TERM -pgid) are delivered to run_hl.sh once and forwarded cleanly once.
+set -m
+"${CMD[@]}" >&3 2>&3 3>&- &
+CHILD_PID=$!
 RUN_STARTED=1
+set +m
+exec 3>&-
+
 set +e
-"${CMD[@]}" 2>&1 | tee -a "$LOG_FILE"
-CAMPAIGN_EXIT=${PIPESTATUS[0]}
+CAMPAIGN_EXIT=0
+while true; do
+  SIGNAL_TRAPPED=0
+  wait "$CHILD_PID"
+  CAMPAIGN_EXIT=$?
+  if [[ "$SIGNAL_TRAPPED" -eq 1 ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    continue
+  fi
+  break
+done
+CHILD_PID=""
+wait "$TEE_PID" 2>/dev/null || true
+TEE_PID=""
 set -e
 
 exit "$CAMPAIGN_EXIT"

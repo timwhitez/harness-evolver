@@ -235,7 +235,7 @@ if [[ "$SKIP_DOCKER" -eq 0 ]]; then
   elif ! command -v docker >/dev/null 2>&1; then
     echo "[cleanup_hl] WARNING: skipping Docker cleanup (docker CLI not found)" >&2
   elif [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] would run: $PYTHON_BIN $DOCKER_SCRIPT --mode $DOCKER_MODE --execute"
+    echo "[dry-run] running Docker cleanup preview: $PYTHON_BIN $DOCKER_SCRIPT --mode $DOCKER_MODE --dry-run"
     "$PYTHON_BIN" "$DOCKER_SCRIPT" --mode "$DOCKER_MODE" --dry-run
   else
     echo "[cleanup_hl] running Docker cleanup (mode=$DOCKER_MODE, volumes untouched)..."

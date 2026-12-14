@@ -1169,7 +1169,11 @@ def test_master_and_codex_loop_limit_values_are_not_runtime_timeouts():
 
     assert "timeout=self.timeout_seconds" not in codex_source
     assert "timeout=self.validation_timeout_seconds" not in codex_source
-    assert "completed = subprocess.run(\n            command," in codex_source
+    assert (
+        "completed = self._run_subprocess_with_cleanup(\n            command,"
+        in codex_source
+    )
+    assert "process.communicate()" in codex_source
     assert "process.communicate(timeout=" not in codex_source
     assert "base_loop_limit_contract" in codex_source
     assert "codex_update_sub_agent_unbounded_by_time_and_round" in loop_limits_source

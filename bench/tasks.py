@@ -56,7 +56,9 @@ class TaskCatalog:
         if not root.exists():
             raise FileNotFoundError(f"TerminalBench task path not found: {root}")
 
-        for task_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        for task_dir in sorted(
+            p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")
+        ):
             task_toml = task_dir / "task.toml"
             metadata: dict[str, object] = {}
             if task_toml.exists():

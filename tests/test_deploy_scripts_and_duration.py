@@ -1090,6 +1090,418 @@ def test_cleanup_hl_sh_docker_dry_run_never_touches_volumes(tmp_path):
             check=True,
         )
         assert f"--mode {expected_mode}" in proc.stdout
+        assert "--dry-run" in proc.stdout
+        assert "would run:" not in proc.stdout
+        assert "--execute" not in proc.stdout
         assert "--volumes" not in proc.stdout
         assert "volume rm" not in proc.stdout
         assert "volume prune" not in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for deploy review round 1 & verifier findings
+# ---------------------------------------------------------------------------
+
+
+def test_regression_pre_argv_drops_campaign_only_flags_and_exits_zero(tmp_path):
+    """Finding #18-1: campaign-loop-only flags must not break regression_check.py."""
+    models_path = tmp_path / "models.yaml"
+    _write_minimal_models_yaml(models_path)
+    env_path = tmp_path / ".env"
+    env_path.write_text("TEST_API_KEY=\n")
+    dataset_dir = _write_task_catalog(tmp_path, count=3)
+
+    # Direct run_campaign.py with all three campaign-only flags
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/run_campaign.py",
+            "--path",
+            str(dataset_dir),
+            "--task",
+            "task-01",
+            "--disable-patience",
+            "--patience",
+            "3",
+            "--stability-run",
+            "--codex-update",
+            "--dry-run",
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--memory-path",
+            str(tmp_path / "trials"),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert payload["min_free_disk_gb"] == 0.0
+    pre_argv = payload["regression"]["pre"]["argv"]
+    post_argv = payload["regression"]["post"]["argv"]
+    assert pre_argv
+    for forbidden in ("--disable-patience", "--patience", "--stability-run"):
+        assert forbidden not in pre_argv
+        assert forbidden not in post_argv
+
+    reg_proc = subprocess.run(
+        [*pre_argv, "--dry-run"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert reg_proc.returncode == 0, reg_proc.stderr
+
+    # Exact regression.pre.argv emitted by run_hl.sh --dry-run must also exit 0
+    hl_dry = _run_hl_dry_run(tmp_path / "hl", [])
+    assert hl_dry.returncode == 0, hl_dry.stderr
+    hl_payload = json.loads(hl_dry.stdout)
+    hl_pre_argv = hl_payload["regression"]["pre"]["argv"]
+    assert hl_pre_argv
+    assert "--disable-patience" not in hl_pre_argv
+    hl_reg = subprocess.run(
+        [*hl_pre_argv, "--dry-run"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hl_reg.returncode == 0, hl_reg.stderr
+
+
+def test_run_hl_sh_exports_venv_bin_to_path_for_child_python(tmp_path):
+    """Finding #18-2: child Python must resolve .venv/bin/harbor and .venv/bin/pytest via PATH."""
+    fake_repo = tmp_path / "repo"
+    venv_bin = fake_repo / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "config" / "models.yaml").write_text("roles: {}\n")
+    (fake_repo / "scripts").mkdir(parents=True)
+
+    # Create a real Python wrapper at .venv/bin/python plus fake harbor & pytest executables
+    venv_py = venv_bin / "python"
+    venv_py.write_text(f"#!/usr/bin/env bash\nexec {shutil.which(sys.executable) or sys.executable} \"$@\"\n")
+    venv_py.chmod(0o755)
+    fake_harbor = venv_bin / "harbor"
+    fake_harbor.write_text("#!/bin/sh\nexit 0\n")
+    fake_harbor.chmod(0o755)
+    fake_pytest = venv_bin / "pytest"
+    fake_pytest.write_text("#!/bin/sh\nexit 0\n")
+    fake_pytest.chmod(0o755)
+
+    (fake_repo / "scripts" / "run_campaign.py").write_text(
+        "import json, os, shutil\n"
+        "print(json.dumps({\n"
+        "    'which_harbor': shutil.which('harbor'),\n"
+        "    'which_pytest': shutil.which('pytest'),\n"
+        "    'path_first': os.environ.get('PATH', '').split(':')[0],\n"
+        "}))\n"
+    )
+
+    # Non-activated shell PATH without .venv/bin
+    env = os.environ.copy()
+    env.pop("HL_PYTHON", None)
+    env["HL_REPO_ROOT"] = str(fake_repo)
+    env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+
+    proc = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(proc.stdout)
+    assert info["which_harbor"] == str(fake_harbor)
+    assert info["which_pytest"] == str(fake_pytest)
+    assert info["path_first"] == str(venv_bin)
+
+
+def test_run_hl_sh_config_preflight_only_recognizes_local_yaml(tmp_path):
+    """Finding #18-5: run_hl.sh must check config/local.yaml (not config/local.yml)."""
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "config" / "models.yaml").write_text("roles: {}\n")
+    (fake_repo / "config" / "local.yml").write_text("roles: {}\n")
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "scripts" / "run_campaign.py").write_text("print('{}')\n")
+
+    env = os.environ.copy()
+    env["HL_REPO_ROOT"] = str(fake_repo)
+    env["HL_PYTHON"] = sys.executable
+
+    only_yml = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "config/local.yaml not present; using config/models.yaml" in only_yml.stderr
+    assert "using config/local.yaml" not in only_yml.stderr
+
+    (fake_repo / "config" / "local.yaml").write_text("roles: {}\n")
+    with_yaml = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Model config: using config/local.yaml" in with_yaml.stderr
+
+
+@pytest.mark.parametrize(
+    ("delivery_mode", "sig", "expected_rc"),
+    [
+        ("pid", signal.SIGTERM, 128 + signal.SIGTERM),
+        ("pgid", signal.SIGINT, 128 + signal.SIGINT),
+        ("pgid", signal.SIGTERM, 128 + signal.SIGTERM),
+    ],
+)
+def test_run_hl_sh_signal_propagation_preserves_log_and_orders_cleanup(
+    tmp_path, delivery_mode, sig, expected_rc
+):
+    """Finding #18-3: SIGTERM/SIGINT propagate cleanly, preserve final JSON log, no orphan."""
+    import time
+
+    fake_repo = tmp_path / f"repo_{delivery_mode}_{sig.name}"
+    venv_bin = fake_repo / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "config" / "models.yaml").write_text("roles: {}\n")
+    (fake_repo / "terminal-bench-tasks" / "terminal-bench" / "task-01").mkdir(parents=True)
+    (fake_repo / ".env.local").write_text("TEST_API_KEY=dummy\n")
+    (fake_repo / "scripts").mkdir(parents=True)
+
+    # Fake preflight binaries (harbor, docker, codex) in .venv/bin
+    for name in ("harbor", "docker", "codex"):
+        exe = venv_bin / name
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+
+    ready_file = fake_repo / "child_ready.txt"
+    events_file = fake_repo / "events.log"
+    child_pid_file = fake_repo / "child_pid.txt"
+
+    # Fake run_campaign.py mimicking run_campaign.py's signal handler (restores prev handler on 1st signal!)
+    (fake_repo / "scripts" / "run_campaign.py").write_text(
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        f"ready = Path({str(ready_file)!r})\n"
+        f"events = Path({str(events_file)!r})\n"
+        f"pid_file = Path({str(child_pid_file)!r})\n"
+        "pid_file.write_text(str(os.getpid()))\n"
+        "caught = []\n"
+        "prev = {}\n"
+        "class Interrupt(BaseException):\n"
+        "    def __init__(self, s): self.s = s\n"
+        "def handler(signum, _frame):\n"
+        "    caught.append(signum)\n"
+        "    for s, p in list(prev.items()):\n"
+        "        signal.signal(s, p)\n"
+        "    prev.clear()\n"
+        "    raise Interrupt(signum)\n"
+        "for s in (signal.SIGTERM, signal.SIGINT):\n"
+        "    prev[s] = signal.getsignal(s)\n"
+        "    signal.signal(s, handler)\n"
+        "ready.write_text('ready')\n"
+        "try:\n"
+        "    time.sleep(30)\n"
+        "except Interrupt as exc:\n"
+        "    time.sleep(0.25)\n"
+        "    with events.open('a') as f:\n"
+        "        f.write('campaign_exiting\\n')\n"
+        "    report = {'stopped_reason': f'signal {exc.s}', 'caught': caught, 'final_json': True}\n"
+        "    print(json.dumps(report, indent=2), flush=True)\n"
+        "    sys.exit(128 + exc.s)\n"
+    )
+
+    # Fake docker_cleanup.py recording when cleanup runs
+    (fake_repo / "scripts" / "docker_cleanup.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(events_file)!r}).open('a') as f:\n"
+        "    f.write('docker_cleanup_ran\\n')\n"
+    )
+
+    env = os.environ.copy()
+    env["HL_REPO_ROOT"] = str(fake_repo)
+    env["HL_PYTHON"] = sys.executable
+    env["PATH"] = f"{venv_bin}:/usr/local/bin:/usr/bin:/bin"
+
+    proc = subprocess.Popen(
+        [
+            str(REPO_ROOT / "run_hl.sh"),
+            "--no-codex-update",
+            "--campaign-id",
+            "sig-test",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not ready_file.exists():
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2)
+            pytest.fail(f"run_hl.sh exited early rc={proc.returncode}: out={out!r} err={err!r}")
+        time.sleep(0.05)
+    assert ready_file.exists(), "child run_campaign.py did not start in time"
+    child_pid = int(child_pid_file.read_text().strip())
+
+    if delivery_mode == "pid":
+        os.kill(proc.pid, sig)
+    else:
+        os.killpg(proc.pid, sig)
+
+    stdout, stderr = proc.communicate(timeout=15)
+    assert proc.returncode == expected_rc, f"rc={proc.returncode}, stdout={stdout!r}, stderr={stderr!r}"
+
+    # Child process must not be orphaned
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    # Final JSON report must be intact in BOTH stdout and LOG_FILE
+    log_file = fake_repo / "trials" / "background_logs" / "sig-test.log"
+    assert log_file.is_file()
+    log_payload = json.loads(log_file.read_text())
+    assert log_payload["final_json"] is True
+    assert log_payload["caught"] == [int(sig)]
+    stdout_payload = json.loads(stdout)
+    assert stdout_payload == log_payload
+
+    # docker_cleanup.py must have run strictly AFTER campaign exited
+    events = events_file.read_text().splitlines()
+    assert events == ["campaign_exiting", "docker_cleanup_ran"]
+
+
+def test_harbor_runner_run_command_terminates_child_process_group_on_base_exception(
+    tmp_path, monkeypatch
+):
+    """Finding #18-4: HarborRunner._run_command must not orphan child process groups on BaseException."""
+    import time
+    from bench.harbor import HarborRunner
+
+    child_pid_file = tmp_path / "grandchild.pid"
+    runner = HarborRunner(dataset_path=None)
+
+    # Spawn a child that spawns a grandchild in the same session, then sleeps
+    cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import os, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"Path({str(child_pid_file)!r}).write_text(f'{{os.getpid()}} {{gc.pid}}')\n"
+            "time.sleep(60)\n"
+        ),
+    ]
+
+    orig_communicate = subprocess.Popen.communicate
+    spawned: list[int] = []
+
+    def interrupt_communicate(self, *args, **kwargs):
+        spawned.append(self.pid)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not child_pid_file.exists():
+            time.sleep(0.02)
+        raise KeyboardInterrupt("simulated campaign signal")
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt_communicate)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            runner._run_command(cmd)
+    finally:
+        monkeypatch.setattr(subprocess.Popen, "communicate", orig_communicate)
+
+    assert spawned
+    assert child_pid_file.exists()
+    parent_pid, grandchild_pid = map(int, child_pid_file.read_text().split())
+    assert parent_pid == spawned[0]
+
+    # Wait briefly for OS reaping of the terminated process group
+    for pid in (parent_pid, grandchild_pid):
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_codex_update_subprocess_cleanup_terminates_process_group_on_base_exception(
+    tmp_path, monkeypatch
+):
+    """Finding #18-4: CodexUpdateEngine subprocess helper must clean child process group on BaseException."""
+    import time
+    from meta.codex_update import CodexUpdateEngine
+
+    pid_file = tmp_path / "codex_child.pid"
+    engine = CodexUpdateEngine(repo_root=tmp_path)
+
+    shell_cmd = (
+        f"{shutil.which(sys.executable) or sys.executable} -c "
+        f"\"import os, time; from pathlib import Path; "
+        f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\""
+    )
+
+    orig_communicate = subprocess.Popen.communicate
+
+    def interrupt_communicate(self, *args, **kwargs):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not pid_file.exists():
+            time.sleep(0.02)
+        raise KeyboardInterrupt("simulated signal during codex validation")
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt_communicate)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            engine._run_subprocess_with_cleanup(
+                shell_cmd,
+                cwd=tmp_path,
+                env=os.environ.copy(),
+                shell=True,
+            )
+    finally:
+        monkeypatch.setattr(subprocess.Popen, "communicate", orig_communicate)
+
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text().strip())
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild_pid, 0)
+
+
+def test_task_catalog_ignores_hidden_directories_like_dot_git(tmp_path):
+    """Finding #12: TaskCatalog.from_terminal_bench_path must skip .git and other dot-dirs."""
+    from bench.tasks import TaskCatalog
+
+    dataset_dir = _write_task_catalog(tmp_path, count=2)
+    (dataset_dir / ".git" / "objects").mkdir(parents=True)
+    (dataset_dir / ".hidden-cache").mkdir(parents=True)
+
+    catalog = TaskCatalog.from_terminal_bench_path(dataset_dir)
+    assert catalog.list_task_ids() == ["task-01", "task-02"]
+    assert ".git" not in catalog.tasks
+    assert ".hidden-cache" not in catalog.tasks

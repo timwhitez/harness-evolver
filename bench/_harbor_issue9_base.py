@@ -733,6 +733,18 @@ class HarborRunner:
                 output=stdout or exc.output,
                 stderr=stderr or exc.stderr,
             ) from exc
+        except BaseException:
+            self._terminate_process_tree(process)
+            for stream in (
+                getattr(process, "stdout", None),
+                getattr(process, "stderr", None),
+            ):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            raise
 
     def _terminate_process_tree(self, process: subprocess.Popen[str]) -> None:
         if process.poll() is not None:
@@ -748,8 +760,16 @@ class HarborRunner:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 return
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         else:
             process.kill()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
 
     def _partial_timeout_trial(
         self,

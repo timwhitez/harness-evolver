@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -447,11 +448,9 @@ class CodexUpdateEngine(UpdateEngine):
             self._last_run = result
             return result
 
-        completed = subprocess.run(
+        completed = self._run_subprocess_with_cleanup(
             command,
             cwd=self.repo_root,
-            capture_output=True,
-            text=True,
             env=self._subprocess_env(),
         )
         events_path.write_text(completed.stdout)
@@ -1050,12 +1049,10 @@ class CodexUpdateEngine(UpdateEngine):
             stdout_path = run_dir / f"validation_{index:02d}_stdout.txt"
             stderr_path = run_dir / f"validation_{index:02d}_stderr.txt"
             started_at = time.time()
-            completed = subprocess.run(
+            completed = self._run_subprocess_with_cleanup(
                 command,
                 cwd=self.repo_root,
                 shell=True,
-                capture_output=True,
-                text=True,
                 env=env,
             )
             timed_out = False
@@ -1100,6 +1097,73 @@ class CodexUpdateEngine(UpdateEngine):
             ),
             results_path,
         )
+
+    def _run_subprocess_with_cleanup(
+        self,
+        command: list[str] | str,
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        shell: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            shell=shell,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=(os.name != "nt"),
+        )
+        try:
+            stdout, stderr = process.communicate()
+            return subprocess.CompletedProcess(
+                command,
+                process.returncode,
+                stdout or "",
+                stderr or "",
+            )
+        except BaseException:
+            self._terminate_process_tree(process)
+            raise
+
+    @staticmethod
+    def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
+        try:
+            if process.poll() is not None:
+                return
+            if os.name != "nt":
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=10)
+                    return
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            for stream in (
+                getattr(process, "stdout", None),
+                getattr(process, "stderr", None),
+            ):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def _write_update_records(
         self,

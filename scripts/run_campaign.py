@@ -589,11 +589,11 @@ def main() -> int:
     parser.add_argument(
         "--min-free-disk-gb",
         type=float,
-        default=25.0,
+        default=0.0,
         help=(
             "Minimum free disk space in GiB required before starting each "
             "round in non-dry-run mode (also enforces <= 92%% filesystem "
-            "usage when enabled). Set <= 0 to disable."
+            "usage when enabled). Disabled by default (0); pass > 0 to enable."
         ),
     )
     parser.add_argument(
@@ -5314,7 +5314,6 @@ def _worker_forward_args(args: argparse.Namespace) -> list[str]:
         ("--max-retries", args.max_retries),
         ("--max-turns-audit", getattr(args, "max_turns_audit", None)),
         ("--n-attempts", args.n_attempts),
-        ("--patience", args.patience),
         ("--models-config", args.models_config),
         ("--trials-config", args.trials_config),
         ("--env-file", args.env_file),
@@ -5337,10 +5336,6 @@ def _worker_forward_args(args: argparse.Namespace) -> list[str]:
         forwarded.append("--yes")
     if args.skip_network_preflight:
         forwarded.append("--skip-network-preflight")
-    if args.disable_patience:
-        forwarded.append("--disable-patience")
-    if args.stability_run:
-        forwarded.append("--stability-run")
     if args.network_hardened_environment is False:
         forwarded.append("--no-network-hardened-environment")
     forwarded.extend(docker_resource_forward_args(args))
