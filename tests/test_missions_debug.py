@@ -370,7 +370,7 @@ def test_mission_planner_prefers_attributed_failure_buckets():
     assert first.allowed_edit_paths == ["bench", "tests"]
     assert first.priority == "P1"
     verifier = packet.feature_candidates[2]
-    assert verifier.allowed_edit_paths == ["harness", "crates", "tests"]
+    assert verifier.allowed_edit_paths == ["harness", "crates", "bench", "tests"]
     assert "status-only" in verifier.rationale
 
 

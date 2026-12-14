@@ -263,6 +263,7 @@ class WorkPacketBuilder:
             mission_debug = self._mission_debug_from_failures(
                 packet_id,
                 failing_task_summaries,
+                allowed_edit_paths=allowed,
             )
             rejected_update_buffer = self._rejected_update_buffer(
                 limit=DEFAULT_REJECTED_UPDATE_BUFFER_LIMIT
@@ -357,6 +358,8 @@ class WorkPacketBuilder:
         self,
         packet_id: str,
         failing_task_summaries: list[dict[str, Any]],
+        *,
+        allowed_edit_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         planner = MissionPlanner()
         task_results = [
@@ -380,6 +383,7 @@ class WorkPacketBuilder:
             covered_mechanism_signatures=[
                 str(entry.get("signature") or "") for entry in coverage_evidence
             ],
+            allowed_edit_paths=allowed_edit_paths,
         ).model_dump(mode="json")
         mission["evidence_summary"]["covered_mechanism_evidence"] = coverage_evidence
         return self.prepare_mission_debug(mission)

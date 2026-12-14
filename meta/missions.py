@@ -30,13 +30,13 @@ REPO_EDIT_ROOTS = {
 }
 
 LOGICAL_COMPONENT_EDIT_ROOTS: dict[str, tuple[str, ...]] = {
-    "context": ("harness", "crates"),
+    "context": ("harness", "crates", "bench"),
     "entrypoint": ("bench", "harness", "crates"),
-    "planning": ("harness", "crates"),
-    "prompts": ("harness", "crates"),
-    "recovery": ("harness", "crates"),
+    "planning": ("harness", "crates", "bench"),
+    "prompts": ("harness", "crates", "bench"),
+    "recovery": ("harness", "crates", "bench"),
     "tools": ("harness",),
-    "verification": ("harness", "crates"),
+    "verification": ("harness", "crates", "bench"),
     "worker_loop": ("bench", "crates", "harness"),
 }
 
@@ -45,8 +45,8 @@ COMPONENT_PREFIX_EDIT_ROOTS: dict[str, tuple[str, ...]] = {
     "bench/_agent_bridge": ("bench", "crates"),
     "bench/resources/hl-worker-core": ("bench", "crates"),
     "crates/hl-worker-core": ("crates", "bench"),
-    "harness/tools/verify": ("harness", "crates"),
-    "harness/recovery": ("harness", "crates"),
+    "harness/tools/verify": ("harness", "crates", "bench"),
+    "harness/recovery": ("harness", "crates", "bench"),
 }
 
 
@@ -544,11 +544,7 @@ class MissionPlanner:
                 statuses=statuses,
             ):
                 self._insert_edit_root_before_tests(allowed_paths, "crates")
-                if any(
-                    self._component_is_worker_core_backed(comp)
-                    for comp in components
-                ) or "agent_execution" in timeout_phases:
-                    self._insert_edit_root_before_tests(allowed_paths, "bench")
+                self._insert_edit_root_before_tests(allowed_paths, "bench")
             if self._bucket_implicates_hl_attribution(
                 category=category,
                 mechanism=mechanism,
@@ -558,6 +554,8 @@ class MissionPlanner:
                 statuses=statuses,
             ):
                 self._insert_edit_root_before_tests(allowed_paths, "hl")
+        if "crates" in allowed_paths:
+            self._insert_edit_root_before_tests(allowed_paths, "bench")
         allowed_paths = self.intersect_allowed_edit_paths(
             allowed_paths,
             packet_allowed_edit_paths,
@@ -759,6 +757,8 @@ class MissionPlanner:
             for mapped_root in LOGICAL_COMPONENT_EDIT_ROOTS.get(root, ()):
                 if mapped_root not in paths:
                     paths.append(mapped_root)
+        if "crates" in paths:
+            self._insert_edit_root_before_tests(paths, "bench")
         if "tests" not in paths:
             paths.append("tests")
         return paths or ["harness", "tests"]
@@ -845,33 +845,82 @@ class MissionPlanner:
             return True
         return "agent_execution" in timeout_phases and statuses.get("timeout", 0) > 0
 
+    @staticmethod
+    def _normalize_edit_path(path: str) -> str:
+        normalized = str(path).replace("\\", "/").strip()
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        normalized = normalized.strip("/")
+        if not normalized:
+            return ""
+        parts = [part for part in normalized.split("/") if part and part != "."]
+        if not parts or any(part == ".." for part in parts):
+            return ""
+        return "/".join(parts)
+
+    @staticmethod
+    def _narrower_overlapping_path(left: str, right: str) -> str:
+        if left == right:
+            return left
+        if left.startswith(right + "/"):
+            return left
+        if right.startswith(left + "/"):
+            return right
+        return ""
+
     @classmethod
     def intersect_allowed_edit_paths(
         cls,
         candidate_paths: list[str],
         packet_allowed_edit_paths: list[str] | None,
     ) -> list[str]:
-        """Intersect candidate edit roots safely with packet-level allowed edit paths."""
+        """Intersect candidate edit paths safely with packet-level allowed edit paths.
+
+        Preserves subpath restrictions by keeping the narrower path whenever a
+        candidate path and packet path overlap, and fails closed (``[]``) when
+        a non-empty ``packet_allowed_edit_paths`` has no overlapping path.
+        """
 
         normalized_candidate: list[str] = []
         for path in candidate_paths:
-            root = str(path).strip().lstrip("./").rstrip("/").split("/", 1)[0]
-            if root in REPO_EDIT_ROOTS and root not in normalized_candidate:
-                normalized_candidate.append(root)
+            normalized = cls._normalize_edit_path(path)
+            if not normalized:
+                continue
+            root = normalized.split("/", 1)[0]
+            if root in REPO_EDIT_ROOTS and normalized not in normalized_candidate:
+                normalized_candidate.append(normalized)
         if not packet_allowed_edit_paths:
             return normalized_candidate or ["harness", "tests"]
 
-        packet_roots: list[str] = []
+        normalized_packet: list[str] = []
         for path in packet_allowed_edit_paths:
-            root = str(path).strip().lstrip("./").rstrip("/").split("/", 1)[0]
-            if root in REPO_EDIT_ROOTS and root not in packet_roots:
-                packet_roots.append(root)
-        if not packet_roots:
-            return normalized_candidate or ["harness", "tests"]
+            normalized = cls._normalize_edit_path(path)
+            if not normalized:
+                continue
+            root = normalized.split("/", 1)[0]
+            if root in REPO_EDIT_ROOTS and normalized not in normalized_packet:
+                normalized_packet.append(normalized)
+        if not normalized_packet:
+            return []
 
-        packet_root_set = set(packet_roots)
-        intersected = [root for root in normalized_candidate if root in packet_root_set]
-        return intersected or packet_roots
+        intersected: list[str] = []
+        for cand in normalized_candidate:
+            for pkt in normalized_packet:
+                narrower = cls._narrower_overlapping_path(cand, pkt)
+                if narrower and narrower not in intersected:
+                    intersected.append(narrower)
+
+        if not intersected:
+            return []
+
+        return [
+            path
+            for path in intersected
+            if not any(
+                other != path and path.startswith(other + "/")
+                for other in intersected
+            )
+        ]
 
     def _slug(self, value: str) -> str:
         chars = []

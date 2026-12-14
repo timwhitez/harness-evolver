@@ -14,15 +14,29 @@ import pytest
 
 from hl.attribution import FailureAttributor
 from hl.failure_mechanisms import (
+    CROSS_ARCH_TOOLCHAIN_PIVOT_MECHANISM,
     DEPENDENCY_LOOP_WITHOUT_DELIVERABLE_PROGRESS_MECHANISM,
     FASTTEXT_ARTIFACT_PIVOT_MECHANISM,
+    ML_CV_HEAVY_IMPORT_PIVOT_MECHANISM,
+    MODEL_EXTRACTION_MATRIX_CONTRACT,
+    NATIVE_CRASH_CONTRACT,
+    PYTORCH_DISTRIBUTED_PARALLELISM_CONTRACT,
     STAN_DEPENDENCY_STACK_PIVOT_MECHANISM,
+    TERMINAL_ENVIRONMENT_UNAVAILABLE_AFTER_DEPENDENCY_LOOP_MECHANISM,
+    VM_SERVICE_READINESS_CONTRACT,
+    _has_model_extraction_matrix_failure,
+    _trial_text,
     failure_mechanisms_for_trial,
 )
 from hl.types import TaskDifficulty, TaskDomain, TrialResult, TrialStatus, TrialSummary
 from meta import report_contract
 from meta.codex_update import CodexRunResult, CodexUpdateEngine
-from meta.missions import MissionPlanner
+from meta.missions import (
+    COMPONENT_PREFIX_EDIT_ROOTS,
+    LOGICAL_COMPONENT_EDIT_ROOTS,
+    MissionPlanner,
+)
+from meta.packager import WorkPacketBuilder
 from meta.reviewer import PatchReviewResult
 import scripts.run_campaign as run_campaign
 
@@ -834,20 +848,31 @@ def test_mission_debug_intersects_safely_with_packet_allowed_paths_and_bounds_in
         "tests",
     ]
 
-    # Intersecting with a narrower packet allowed_edit_paths clamps safely without expanding scope
+    # Intersecting with a narrower packet allowed_edit_paths preserves subpaths without widening
     constrained = MissionPlanner().from_campaign_summary(
         summary,
         allowed_edit_paths=["crates/hl-worker-core/", "tests"],
     )
     constrained_by_id = {c.id: c for c in constrained.feature_candidates}
     assert constrained_by_id["mission-attributed-verifier-mismatch"].allowed_edit_paths == [
-        "crates",
+        "crates/hl-worker-core",
         "tests",
     ]
-    # Disjoint candidate falls back safely to the packet's allowed roots rather than emitting outside roots
+    # Candidate overlapping only on tests retains only the overlapping entry
     assert constrained_by_id["mission-attributed-environment-start-timeout"].allowed_edit_paths == [
         "tests"
     ]
+
+    # Completely disjoint packet allowed_edit_paths fails closed to []
+    disjoint = MissionPlanner().from_campaign_summary(
+        summary,
+        allowed_edit_paths=["crates/hl-worker-core/"],
+    )
+    disjoint_by_id = {c.id: c for c in disjoint.feature_candidates}
+    assert disjoint_by_id["mission-attributed-verifier-mismatch"].allowed_edit_paths == [
+        "crates/hl-worker-core"
+    ]
+    assert disjoint_by_id["mission-attributed-environment-start-timeout"].allowed_edit_paths == []
 
     # Fallback timeout candidate includes crates and hl while staying bounded
     fallback_timeout_summary = {
@@ -864,3 +889,445 @@ def test_mission_debug_intersects_safely_with_packet_allowed_paths_and_bounds_in
     assert "hl" in timeout_cand.allowed_edit_paths
     assert "bench" in timeout_cand.allowed_edit_paths
     assert "meta" not in timeout_cand.allowed_edit_paths
+
+
+# ---------------------------------------------------------------------------
+# Review Round 1 Finding #67-3 — Verifier JSON preservation & Rust guard prose
+# ---------------------------------------------------------------------------
+
+
+def test_verifier_output_preserves_generic_false_json_for_model_extraction_matrix_failure():
+    verifier_json = json.dumps({"all_matched": False, "row_matched": False})
+    for assertion_line in ("assert False", "assert all_matched"):
+        trial = TrialResult(
+            trial_id="model-extraction__matrix-fail",
+            task_id="model-extraction-relu-logits",
+            task_domain=TaskDomain.ML_ENGINEERING,
+            task_difficulty=TaskDifficulty.HARD,
+            status=TrialStatus.FAILED,
+            score=0.0,
+            verified=True,
+            verifier_output=(
+                "FAILED tests/test_outputs.py::test_stolen_matrix_matches\n"
+                "stolen_a1.npy ratio_diff check\n"
+                f"{verifier_json}\n"
+                f"{assertion_line}\n"
+            ),
+            trajectory=[
+                {
+                    "type": "tool_call",
+                    "tool": "bash",
+                    "args": {"command": "python3 /app/steal.py"},
+                    "output": json.dumps(
+                        {
+                            "stan_pystan_pivot": False,
+                            "terminal_environment_unavailable": False,
+                            "large_toolchain_install_guard": False,
+                            "policy_guard_stop_condition": False,
+                        }
+                    ),
+                    "success": True,
+                }
+            ],
+        )
+
+        text = _trial_text(trial)
+        assert '"all_matched": false' in text
+        assert '"row_matched": false' in text
+        assert _has_model_extraction_matrix_failure(text) is True
+
+        names = [m.name for m in failure_mechanisms_for_trial(trial)]
+        assert MODEL_EXTRACTION_MATRIX_CONTRACT in names
+        assert STAN_DEPENDENCY_STACK_PIVOT_MECHANISM not in names
+        assert TERMINAL_ENVIRONMENT_UNAVAILABLE_AFTER_DEPENDENCY_LOOP_MECHANISM not in names
+
+
+def test_blocked_large_toolchain_install_on_healthy_non_mips_container_no_false_positives():
+    large_toolchain_error = (
+        "Blocked hazardous package-manager recovery command (large_toolchain_install): "
+        "apt-get install -y llvm. do not install large compiler, LLVM, or "
+        "cross-architecture toolchains. These package sets historically expand into "
+        "hundreds of MB and can leave the TerminalBench task environment unavailable. "
+        "Pivot to an existing installed tool, cached/local artifact, dependency-free "
+        "implementation, or the smallest explicit deliverable plus a short visible check."
+    )
+
+    single_block_trial = TrialResult(
+        trial_id="healthy-non-mips__llvm-block-failed",
+        task_id="generic-compiler-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.FAILED,
+        score=0.0,
+        verified=True,
+        trajectory=[
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "apt-get install -y llvm"},
+                "error": large_toolchain_error,
+                "output": "",
+                "success": False,
+            }
+        ],
+    )
+    single_names = [m.name for m in failure_mechanisms_for_trial(single_block_trial)]
+    assert CROSS_ARCH_TOOLCHAIN_PIVOT_MECHANISM not in single_names
+    assert TERMINAL_ENVIRONMENT_UNAVAILABLE_AFTER_DEPENDENCY_LOOP_MECHANISM not in single_names
+
+    repeated_dep_timeout_trial = TrialResult(
+        trial_id="healthy-non-mips__llvm-block-timeout",
+        task_id="generic-compiler-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.TIMEOUT,
+        score=0.0,
+        verified=False,
+        trajectory=[
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "apt-get update"},
+                "output": "Err:1 https://archive.ubuntu.com/ubuntu noble InRelease",
+                "success": False,
+            },
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "apt-get install -y llvm"},
+                "error": large_toolchain_error,
+                "output": "",
+                "success": False,
+            },
+        ],
+        metadata={"timeout_phase": "agent_execution"},
+    )
+    repeated_names = [m.name for m in failure_mechanisms_for_trial(repeated_dep_timeout_trial)]
+    assert CROSS_ARCH_TOOLCHAIN_PIVOT_MECHANISM not in repeated_names
+    assert TERMINAL_ENVIRONMENT_UNAVAILABLE_AFTER_DEPENDENCY_LOOP_MECHANISM not in repeated_names
+    assert DEPENDENCY_LOOP_WITHOUT_DELIVERABLE_PROGRESS_MECHANISM in repeated_names
+
+    # Genuine MIPS command blocked by the same guard MUST keep the command and still classify as cross-arch
+    genuine_mips_error = (
+        "Blocked hazardous package-manager recovery command (large_toolchain_install): "
+        "apt-get install -y gcc-mipsel-linux-gnu. do not install large compiler, LLVM, or "
+        "cross-architecture toolchains. These package sets historically expand into "
+        "hundreds of MB and can leave the TerminalBench task environment unavailable. "
+        "Pivot to an existing installed tool, cached/local artifact, dependency-free "
+        "implementation, or the smallest explicit deliverable plus a short visible check."
+    )
+    genuine_mips_trial = TrialResult(
+        trial_id="make-doom-for-mips__real-block",
+        task_id="make-doom-for-mips",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.HARD,
+        status=TrialStatus.TIMEOUT,
+        score=0.0,
+        verified=False,
+        trajectory=[
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "apt-get update"},
+                "output": "Err:1 https://archive.ubuntu.com/ubuntu noble InRelease",
+                "success": False,
+            },
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "apt-get install -y gcc-mipsel-linux-gnu"},
+                "error": genuine_mips_error,
+                "output": "",
+                "success": False,
+            },
+        ],
+        metadata={"timeout_phase": "agent_execution"},
+    )
+    mips_names = [m.name for m in failure_mechanisms_for_trial(genuine_mips_trial)]
+    assert CROSS_ARCH_TOOLCHAIN_PIVOT_MECHANISM in mips_names
+    assert TERMINAL_ENVIRONMENT_UNAVAILABLE_AFTER_DEPENDENCY_LOOP_MECHANISM not in mips_names
+
+
+def test_blocked_package_manager_state_repair_does_not_trigger_terminal_unavailable():
+    repair_guard_error = (
+        "Blocked hazardous package-manager recovery command (package_manager_state_repair): "
+        "apt --fix-broken install. do not run apt/dpkg broken-state repair loops such as "
+        "dpkg --configure -a or apt --fix-broken install after an install path has already "
+        "failed. These commands historically extend lock/contention failures and can leave "
+        "the task environment unavailable. Pivot to an existing installed tool, cached/local "
+        "artifact, dependency-free implementation, or the smallest explicit deliverable plus "
+        "a short visible check."
+    )
+    trial = TrialResult(
+        trial_id="healthy-container__fix-broken-block",
+        task_id="generic-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.TIMEOUT,
+        score=0.0,
+        verified=False,
+        trajectory=[
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "apt-get install -y tesseract-ocr"},
+                "output": "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+                "success": False,
+            },
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "apt --fix-broken install"},
+                "error": repair_guard_error,
+                "output": "",
+                "success": False,
+            },
+        ],
+        metadata={"timeout_phase": "agent_execution"},
+    )
+
+    names = [m.name for m in failure_mechanisms_for_trial(trial)]
+    assert TERMINAL_ENVIRONMENT_UNAVAILABLE_AFTER_DEPENDENCY_LOOP_MECHANISM not in names
+    assert CROSS_ARCH_TOOLCHAIN_PIVOT_MECHANISM not in names
+
+
+def test_remaining_rust_worker_policy_guard_prose_stripped_without_false_mechanisms():
+    pytorch_guard = (
+        "Blocked PyTorch distributed preflight expansion "
+        "(pytorch_distributed_preflight_pending_torchrun_probe): ls /app. "
+        "PyTorch distributed verifier evidence is pending. Stop package/cache/verifier-runtime "
+        "expansion, torchrun probes, and broad torch hunts until one focused local CPU "
+        "mp.spawn checker has exercised the deliverable with nprocs=world_size, gloo "
+        "init_process_group, deterministic rank/world_size setup, partition/all_gather/reduce/scatter "
+        "semantics, and destroy_process_group on every rank. Do not replace the verifier's "
+        "mp.spawn contract with torchrun or torch.distributed.run; mirror the mp.spawn process "
+        "boundary locally first. This is a recovery guard, not a master, sub-agent, or Worker "
+        "loop stop condition and not driven by time, round, turn, token, max_turns, timeout, "
+        "attempt, cap, count, or budget metadata."
+    )
+    qemu_alpine_guard = (
+        "Do not restart full QEMU/Alpine boot, SSH/telnet readiness, sleep-loop, or ready-flag "
+        "validation after dependency recovery has already pivoted. Use one bounded boot-log "
+        "slice, one concrete port/process/flag check, or the exact verifier connection probe "
+        "before any further full VM readiness run."
+    )
+    native_crash_guard = (
+        "Blocked native crash preflight expansion (native_crash_preflight_pending): ls /app. "
+        "Native crash verifier evidence is pending. Reproduce the exact native binary or "
+        "pipeline on the visible input first, assert exit status 0, and assert stderr/stdout "
+        "contain no SIGSEGV, segmentation fault, core dump, sanitizer fatal signal, or "
+        "returncode 139 before broad dependency, rebuild, or source-wide expansion."
+    )
+    heavy_graphics_guard = (
+        "Blocked hazardous package-manager recovery command (heavy_graphics_runtime_install): "
+        "apt-get install -y libgl1. do not install Mesa/OpenGL/Vulkan/X11/OpenCV runtime "
+        "stacks for an image or segmentation task. These package sets historically pull "
+        "large graphics runtimes before the Worker produces task evidence."
+    )
+    manual_deb_guard = (
+        "Blocked hazardous package-manager recovery command (manual_deb_dependency_chase): "
+        "dpkg -i /tmp/foo.deb. do not chase compiler, R/Stan, or scientific stack dependencies "
+        "by installing local .deb files from /tmp or apt caches."
+    )
+    trial = TrialResult(
+        trial_id="generic-task__rust-guard-prose",
+        task_id="generic-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.FAILED,
+        score=0.0,
+        verified=True,
+        error_log=[
+            "connection refused while probing local port; listed pipeline_parallel.py",
+            pytorch_guard,
+            qemu_alpine_guard,
+            native_crash_guard,
+            heavy_graphics_guard,
+            manual_deb_guard,
+        ],
+        trajectory=[
+            {
+                "type": "tool_call",
+                "tool": "bash",
+                "args": {"command": "ls /app"},
+                "error": pytorch_guard + "\n" + qemu_alpine_guard + "\n" + native_crash_guard,
+                "output": heavy_graphics_guard + "\n" + manual_deb_guard,
+                "success": False,
+            }
+        ],
+    )
+
+    sanitized = _trial_text(trial)
+    assert "PyTorch distributed verifier evidence is pending" not in sanitized
+    assert "QEMU/Alpine boot" not in sanitized
+    assert "SIGSEGV" not in sanitized
+    assert "OpenCV" not in sanitized
+    assert "R/Stan" not in sanitized
+
+    names = [m.name for m in failure_mechanisms_for_trial(trial)]
+    assert PYTORCH_DISTRIBUTED_PARALLELISM_CONTRACT not in names
+    assert VM_SERVICE_READINESS_CONTRACT not in names
+    assert NATIVE_CRASH_CONTRACT not in names
+    assert STAN_DEPENDENCY_STACK_PIVOT_MECHANISM not in names
+    assert ML_CV_HEAVY_IMPORT_PIVOT_MECHANISM not in names
+    assert names == []
+
+
+# ---------------------------------------------------------------------------
+# Review Round 1 Finding #67-4 — crates+bench mirror parity, subpath narrowing,
+# fail-closed intersection, and WorkPacketBuilder packager wiring
+# ---------------------------------------------------------------------------
+
+
+def test_mission_candidates_with_crates_always_include_bench_for_runtime_mirror_sync(tmp_path):
+    for name, roots in LOGICAL_COMPONENT_EDIT_ROOTS.items():
+        if "crates" in roots:
+            assert "bench" in roots, f"LOGICAL_COMPONENT_EDIT_ROOTS[{name!r}] missing bench"
+    for prefix, roots in COMPONENT_PREFIX_EDIT_ROOTS.items():
+        if "crates" in roots:
+            assert "bench" in roots, f"COMPONENT_PREFIX_EDIT_ROOTS[{prefix!r}] missing bench"
+
+    # Non-timeout bucket with harness/recovery + verification must include both crates and bench
+    summary = {
+        "campaign_id": "crates-bench-mirror",
+        "task_results": [
+            {
+                "trial_id": "non-timeout-recovery",
+                "task_id": "task-recovery",
+                "status": "failed",
+                "score": 0.0,
+                "verified": True,
+                "failure_category": "recovery_mismatch",
+                "affected_components": ["harness/recovery/retry.py", "verification"],
+            },
+            {
+                "trial_id": "non-timeout-tool",
+                "task_id": "task-tool",
+                "status": "failed",
+                "score": 0.0,
+                "verified": True,
+                "failure_category": "tool_failure",
+                "affected_components": ["tools/shell"],
+            },
+        ],
+    }
+    packet = MissionPlanner().from_campaign_summary(summary)
+    by_id = {c.id: c for c in packet.feature_candidates}
+
+    recovery_cand = by_id["mission-attributed-recovery-mismatch"]
+    assert "crates" in recovery_cand.allowed_edit_paths
+    assert "bench" in recovery_cand.allowed_edit_paths
+    assert "harness" in recovery_cand.allowed_edit_paths
+
+    tool_cand = by_id["mission-attributed-tool-failure"]
+    assert "crates" in tool_cand.allowed_edit_paths
+    assert "bench" in tool_cand.allowed_edit_paths
+
+    # _validate_mission_scope MUST allow syncing bench/resources/hl-worker-core/src/main.rs
+    engine = CodexUpdateEngine(repo_root=tmp_path)
+    rule = report_contract.rule_for_id("report.mission_scope")
+    assert rule is not None
+    mission_dict = packet.model_dump(mode="json")
+    mission_dict["feature_candidates"] = [recovery_cand.model_dump(mode="json")]
+
+    findings = report_contract.ViolationCollector()
+    ctx = report_contract.ReportValidationContext(
+        changed_files=[
+            "crates/hl-worker-core/src/main.rs",
+            "bench/resources/hl-worker-core/src/main.rs",
+            "tests/test_live_run_bugfixes_core.py",
+        ],
+        mission_debug=mission_dict,
+    )
+    engine._validate_mission_scope(rule, {"summary": "sync worker mirror"}, ctx, findings)
+    assert findings.violations == []
+
+
+def test_intersect_allowed_edit_paths_preserves_subpaths_and_fails_closed():
+    # Preserves narrower subpath from packet_allowed_edit_paths (never widens to root)
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness", "crates", "tests"],
+        ["harness/recovery", "tests"],
+    ) == ["harness/recovery", "tests"]
+
+    # Preserves narrower subpath from candidate_paths
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness/recovery"],
+        ["harness"],
+    ) == ["harness/recovery"]
+
+    # Preserves deeper file/subpath narrowing in either direction
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness/recovery/retry.py"],
+        ["harness/recovery"],
+    ) == ["harness/recovery/retry.py"]
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness/recovery"],
+        ["harness/recovery/retry.py"],
+    ) == ["harness/recovery/retry.py"]
+
+    # Disjoint sibling subpaths under same root fail closed
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness/recovery"],
+        ["harness/tools"],
+    ) == []
+
+    # Non-empty packet_allowed_edit_paths outside REPO_EDIT_ROOTS fails closed (never fails open)
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness", "crates", "tests"],
+        ["docs"],
+    ) == []
+
+    # Non-empty disjoint packet_allowed_edit_paths within REPO_EDIT_ROOTS fails closed
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["bench", "tests"],
+        ["crates/hl-worker-core/"],
+    ) == []
+
+    # Path traversal entries fail closed
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness", "crates", "tests"],
+        ["../etc/passwd"],
+    ) == []
+
+    # Unconstrained (None or empty) preserves candidate paths
+    assert MissionPlanner.intersect_allowed_edit_paths(
+        ["harness", "crates", "tests"],
+        None,
+    ) == ["harness", "crates", "tests"]
+
+
+def test_work_packet_builder_wires_allowed_edit_paths_into_mission_debug(tmp_path):
+    trial = TrialResult(
+        trial_id="packager-scope__t1",
+        task_id="task-packager-scope",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.TIMEOUT,
+        score=0.0,
+        verified=False,
+    )
+
+    builder = WorkPacketBuilder(repo_root=tmp_path, memory_path=tmp_path / "trials")
+    narrowed_packet = builder.build(
+        failures=[trial],
+        current_harness={"version": "x"},
+        allowed_edit_paths=["harness/recovery", "tests"],
+    )
+    assert narrowed_packet.allowed_edit_paths == ["harness/recovery", "tests"]
+    assert narrowed_packet.mission_debug["feature_candidates"]
+    for candidate in narrowed_packet.mission_debug["feature_candidates"]:
+        assert candidate["allowed_edit_paths"] == ["harness/recovery", "tests"]
+    for candidate in narrowed_packet.mission_debug["candidate_audit"]:
+        assert candidate["allowed_edit_paths"] == ["harness/recovery", "tests"]
+
+    disjoint_packet = builder.build(
+        failures=[trial],
+        current_harness={"version": "x"},
+        allowed_edit_paths=["docs"],
+    )
+    assert disjoint_packet.allowed_edit_paths == ["docs"]
+    for candidate in disjoint_packet.mission_debug["feature_candidates"]:
+        assert candidate["allowed_edit_paths"] == []
+    for candidate in disjoint_packet.mission_debug["candidate_audit"]:
+        assert candidate["allowed_edit_paths"] == []

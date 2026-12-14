@@ -1394,16 +1394,18 @@ def failure_mechanism_names_for_trial(trial: Any) -> list[str]:
 
 
 _SELF_REFERENTIAL_TELEMETRY_KEY_PATTERN = (
+    r"(?:"
     r"[a-z][a-z0-9_]*(?:"
-    r"_pivot|_mechanism|_contract|_contracts|_stop_condition|_audit_only"
-    r"|_limit_driven|_preflight_required|_preflight_turn"
+    r"_pivot|_mechanism|_mechanisms|_contract|_contracts|_stop_condition|_audit_only"
+    r"|_limit_driven|_guard|_guard_turn|_guard_reason|_policy|_checkpoint"
+    r"|_checkpoint_turn|_checkpoint_count|_loop|_setup_trap"
+    r"|_preflight_required|_preflight_pending|_preflight_turn"
     r"|_preflight_reference_turn|_observed_turn|_touched_turn"
     r"|_artifact_path|_source_context_paths"
     r")"
-)
-_QUOTED_BOOL_FALSE_TELEMETRY_RE = re.compile(
-    r"""(?:\\?["'])[a-z][a-z0-9_]*_[a-z0-9_]*(?:\\?["'])\s*:\s*false\b""",
-    re.IGNORECASE,
+    r"|terminal_environment_unavailable"
+    r"|hazardous_dependency_artifact_first_pending"
+    r")"
 )
 _QUOTED_EMPTY_SCHEMA_TELEMETRY_RE = re.compile(
     rf"""(?:\\?["']){_SELF_REFERENTIAL_TELEMETRY_KEY_PATTERN}(?:\\?["'])\s*:\s*(?:false|null|none|\[\s*\]|\\?""|\\?''|0\b)""",
@@ -1437,6 +1439,34 @@ _HARNESS_GUARD_BOILERPLATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
+            r"do not install (?:large compiler,\s*LLVM,\s*or cross-architecture toolchains|Mesa/OpenGL/Vulkan/X11/OpenCV runtime stacks)[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"do not chase compiler,\s*R/Stan,\s*or scientific stack dependencies[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"do not hide package-manager install/download work[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            r"do not run apt/dpkg(?: broken-state repair loops|/pip/R package managers in the background)[^\n]*",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
             r"do not replace (?:a failing package manager|package-manager failure|missing RDFLib/SPARQL tooling|the verifier's mp\.spawn contract) with[^\n]*",
             re.IGNORECASE,
         ),
@@ -1444,7 +1474,7 @@ _HARNESS_GUARD_BOILERPLATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"Do not restart (?:full VM/QEMU/boot-wait|PyStan,\s*RStan,\s*httpstan,\s*StanHeaders)[^\n]*",
+            r"Do not (?:restart (?:full VM/QEMU/boot-wait|full QEMU/Alpine boot|PyStan,\s*RStan,\s*httpstan,\s*StanHeaders)|replay full QEMU/Alpine boot)[^\n]*",
             re.IGNORECASE,
         ),
         "",
@@ -1458,7 +1488,7 @@ _HARNESS_GUARD_BOILERPLATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?:Structured CSV/table|DNA primer|SPARQL static|PyTorch distributed|Dataset-shard generalization) preflight is pending[^\n]*",
+            r"(?:Structured CSV/table|DNA primer|SPARQL static|PyTorch distributed|Dataset-shard generalization|Native crash)\s+(?:preflight|verifier evidence) is pending[^\n]*",
             re.IGNORECASE,
         ),
         "",
@@ -1498,7 +1528,6 @@ def _strip_self_referential_telemetry(text: str) -> str:
     if not text:
         return ""
     cleaned = _QUOTED_EMPTY_SCHEMA_TELEMETRY_RE.sub("", text)
-    cleaned = _QUOTED_BOOL_FALSE_TELEMETRY_RE.sub("", cleaned)
     cleaned = _UNQUOTED_FALSE_SCHEMA_TELEMETRY_RE.sub("", cleaned)
     return cleaned
 
@@ -1523,8 +1552,10 @@ def _sanitize_mechanism_text(text: str) -> str:
 
 
 def _trial_text(trial: Any) -> str:
-    parts: list[str] = [
-        str(getattr(trial, "verifier_output", "") or ""),
+    verifier_text = _strip_self_referential_telemetry(
+        str(getattr(trial, "verifier_output", "") or "")
+    )
+    worker_parts: list[str] = [
         "\n".join(str(item) for item in (getattr(trial, "error_log", []) or [])),
     ]
     for raw in [
@@ -1533,7 +1564,7 @@ def _trial_text(trial: Any) -> str:
     ]:
         if not isinstance(raw, dict):
             continue
-        parts.extend(
+        worker_parts.extend(
             str(raw.get(key) or "")
             for key in (
                 "command",
@@ -1548,9 +1579,13 @@ def _trial_text(trial: Any) -> str:
         )
         arguments = raw.get("arguments") or raw.get("args")
         if isinstance(arguments, dict):
-            parts.extend(str(value or "") for value in arguments.values())
-    raw_text = "\n".join(part for part in parts if part)
-    return _sanitize_mechanism_text(raw_text)
+            worker_parts.extend(str(value or "") for value in arguments.values())
+    sanitized_worker_text = _sanitize_mechanism_text(
+        "\n".join(part for part in worker_parts if part)
+    )
+    return "\n".join(
+        part for part in (verifier_text, sanitized_worker_text) if part
+    )
 
 
 def _trial_status_allows_dependency_loop_mechanism(trial: Any) -> bool:
@@ -2457,7 +2492,7 @@ def _trial_has_terminal_environment_signal(trial: Any, text: str) -> bool:
         for part in [
             str(metadata.get("terminal_environment_marker") or ""),
             str(metadata.get("terminal_environment_reason") or ""),
-            text,
+            _sanitize_mechanism_text(text),
         ]
         if part
     ).lower()
