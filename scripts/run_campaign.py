@@ -6,13 +6,18 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import inspect
 import json
+import math
 import os
 import re
-import signal
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -71,6 +76,15 @@ class RegressionRunResult:
     stderr: str = ""
 
 
+class _CampaignSignalInterrupt(BaseException):
+    """Raised by the campaign SIGINT/SIGTERM handler to flush state cleanly."""
+
+    def __init__(self, signum: int, sig_name: str) -> None:
+        self.signum = signum
+        self.sig_name = sig_name
+        super().__init__(f"external cancellation (signal {sig_name})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -99,6 +113,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--random-count",
+        "--tasks-per-iteration",
+        dest="random_count",
         type=int,
         default=None,
         help=(
@@ -457,8 +473,8 @@ def main() -> int:
         action="store_true",
         help=(
             "Label repeated evaluation as a stability measurement. This flag "
-            "does not enable, cap, or bound iterations; --iterations remains "
-            "audit-only with or without --codex-update."
+            "does not enable, cap, or bound iterations; explicit --iterations "
+            "or --duration targets apply the same with or without --codex-update."
         ),
     )
     parser.add_argument("--codex-bin", default=None)
@@ -511,7 +527,18 @@ def main() -> int:
         help=(
             "Requested campaign rounds. A positive value stops the campaign "
             "after that many persisted round summaries, including summaries "
-            "restored by --resume."
+            "restored by --resume. Use 0 for unlimited."
+        ),
+    )
+    parser.add_argument(
+        "--duration",
+        type=str,
+        default=None,
+        help=(
+            "Explicit operator-requested campaign wall-clock duration target "
+            "(checked at round boundaries only, never mid-round). Accepts "
+            "seconds (e.g. 3600) or compound units (e.g. 90s, 30m, 2h, 1h30m, "
+            "1d). Use 0 or empty for unlimited."
         ),
     )
     parser.add_argument(
@@ -559,6 +586,25 @@ def main() -> int:
         default=None,
         help="Best Harbor job directory to use for dry-run submit checks",
     )
+    parser.add_argument(
+        "--min-free-disk-gb",
+        type=float,
+        default=25.0,
+        help=(
+            "Minimum free disk space in GiB required before starting each "
+            "round in non-dry-run mode (also enforces <= 92%% filesystem "
+            "usage when enabled). Set <= 0 to disable."
+        ),
+    )
+    parser.add_argument(
+        "--docker-cleanup-between-rounds",
+        action="store_true",
+        help=(
+            "Run conservative HL-only Docker container cleanup "
+            "(scripts/docker_cleanup.py --mode containers --execute) after "
+            "each completed round in non-dry-run mode."
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -584,7 +630,15 @@ def main() -> int:
 
     trials_config = _load_trials_config(Path(args.trials_config))
     _apply_execution_defaults(args, parser)
-    iteration_limit = _iteration_limit(args, trials_config, parser)
+    if not math.isfinite(args.min_free_disk_gb):
+        parser.error("--min-free-disk-gb must be a finite number")
+    requested_duration_seconds = _parse_duration_seconds(args.duration, parser)
+    iteration_limit = _iteration_limit(
+        args,
+        trials_config,
+        parser,
+        requested_duration_seconds=requested_duration_seconds,
+    )
     round_task_concurrency = _round_task_concurrency(args, trials_config, parser)
     docker_concurrency_budget = validate_docker_concurrency_budget(
         concurrency=round_task_concurrency,
@@ -699,6 +753,16 @@ def main() -> int:
                     "iterations_stop_condition": bool(
                         iteration_limit is not None and iteration_limit > 0
                     ),
+                    "requested_duration_seconds": requested_duration_seconds,
+                    "elapsed_wall_time_seconds": 0.0,
+                    "duration_stop_condition": bool(
+                        requested_duration_seconds is not None
+                        and requested_duration_seconds > 0
+                    ),
+                    "min_free_disk_gb": args.min_free_disk_gb,
+                    "docker_cleanup_between_rounds": bool(
+                        args.docker_cleanup_between_rounds
+                    ),
                     "loop_limit_contract": _loop_limit_contract(
                         iteration_limit=iteration_limit,
                         args=args,
@@ -709,6 +773,7 @@ def main() -> int:
                         requested_iterations_stop=bool(
                             iteration_limit is not None and iteration_limit > 0
                         ),
+                        requested_duration_seconds=requested_duration_seconds,
                     ),
                     "harbor_command": commands[0].shell_command() if commands else "",
                     "harbor_commands": [command.shell_command() for command in commands],
@@ -778,6 +843,11 @@ def main() -> int:
         )
         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
 
+    campaign_started_monotonic = time.monotonic()
+
+    def _elapsed_wall_time_seconds() -> float:
+        return round(max(0.0, time.monotonic() - campaign_started_monotonic), 3)
+
     def on_trial_recorded(**kwargs: Any) -> None:
         trial = kwargs["trial"]
         _record_campaign_trial(
@@ -806,6 +876,8 @@ def main() -> int:
             task_rotation=task_rotation,
             stopped_reason=f"checkpoint after task {trial.task_id}",
             checkpoint=True,
+            requested_duration_seconds=requested_duration_seconds,
+            elapsed_wall_time_seconds=_elapsed_wall_time_seconds(),
         )
         _write_campaign_checkpoint_report(memory_path, args.campaign_id, checkpoint_report)
 
@@ -821,30 +893,38 @@ def main() -> int:
         return False
 
     if args.codex_update:
-        loop.system.set_update_engine(
-            CodexUpdateEngine(
-                repo_root=Path("."),
-                codex_bin=codex_config["codex_bin"],
-                model=codex_config["model"],
-                sandbox=codex_config["sandbox"],
-                reasoning_effort=codex_config.get("reasoning_effort"),
-                provider_name=codex_config.get("provider_name"),
-                provider_base_url=codex_config.get("provider_base_url"),
-                provider_env_key=codex_config.get("provider_env_key"),
-                provider_wire_api=codex_config.get("provider_wire_api", "responses"),
-                provider_requires_openai_auth=codex_config.get(
-                    "provider_requires_openai_auth"
-                ),
-                codex_home=codex_config.get("codex_home"),
-                codex_config_home=codex_config.get("codex_config_home"),
-                timeout_seconds=codex_config.get("timeout_seconds"),
-                allow_dirty_baseline=codex_config.get("allow_dirty_baseline", False),
-                events_dir=memory_path / "diffs",
-                dry_run=args.codex_dry_run,
-                env_file=args.env_file or ".env.local",
-                goal_store=goal_store,
-            )
+        codex_engine_kwargs: dict[str, Any] = {
+            "repo_root": Path("."),
+            "codex_bin": codex_config["codex_bin"],
+            "model": codex_config["model"],
+            "sandbox": codex_config["sandbox"],
+            "reasoning_effort": codex_config.get("reasoning_effort"),
+            "provider_name": codex_config.get("provider_name"),
+            "provider_base_url": codex_config.get("provider_base_url"),
+            "provider_env_key": codex_config.get("provider_env_key"),
+            "provider_wire_api": codex_config.get("provider_wire_api", "responses"),
+            "provider_requires_openai_auth": codex_config.get(
+                "provider_requires_openai_auth"
+            ),
+            "codex_home": codex_config.get("codex_home"),
+            "codex_config_home": codex_config.get("codex_config_home"),
+            "timeout_seconds": codex_config.get("timeout_seconds"),
+            "allow_dirty_baseline": codex_config.get("allow_dirty_baseline", False),
+            "events_dir": memory_path / "diffs",
+            "dry_run": args.codex_dry_run,
+            "env_file": args.env_file or ".env.local",
+            "goal_store": goal_store,
+        }
+        init_target = (
+            CodexUpdateEngine.__init__
+            if isinstance(CodexUpdateEngine, type)
+            else CodexUpdateEngine
         )
+        if "model_context_window" in inspect.signature(init_target).parameters:
+            codex_engine_kwargs["model_context_window"] = codex_config.get(
+                "model_context_window"
+            )
+        loop.system.set_update_engine(CodexUpdateEngine(**codex_engine_kwargs))
 
     summaries = []
     submit_results = []
@@ -859,43 +939,63 @@ def main() -> int:
     last_codex_update_summary: Any | None = _last_accepted_codex_update_summary(
         campaign_state
     )
-    while True:
-        if _explicit_requested_iteration_target_complete(
-            goal_store,
-            iteration_limit=iteration_limit,
-            completed_iterations=len(campaign_state.get("summaries") or []),
-        ):
-            stopped_reason = "explicit local target completion after requested iterations"
-            break
-        if not loop.should_continue():
-            stopped_reason = _campaign_goal_terminal_reason(loop)
-            break
 
-        all_pending_tasks = _pending_campaign_tasks(campaign_tasks, campaign_state)
-        tasks = _iteration_tasks(
-            campaign_tasks=campaign_tasks,
-            fixed_tasks=_cap_pending_tasks(
-                _fixed_iteration_task_slice(campaign_tasks, all_pending_tasks),
-                args.run_task_cap,
-                parser,
-            ),
-            campaign_state=campaign_state,
-            rotation_plan=task_rotation,
-            parser=parser,
-        )
-        if not tasks:
-            _record_task_epoch_rollover_event(
-                campaign_state,
-                iteration=loop.iteration + 1,
-                reason=(
-                    "campaign task selection produced no runnable tasks; "
-                    "recording an epoch rollover and rebuilding the selected "
-                    "task pool because pool exhaustion is not a master-loop "
-                    "stop condition"
-                ),
+    def _maybe_run_between_round_docker_cleanup() -> None:
+        if not args.docker_cleanup_between_rounds:
+            return
+        cleanup_event = _run_between_round_docker_cleanup(iteration=loop.iteration)
+        campaign_state.setdefault("resource_guardrail_events", []).append(cleanup_event)
+        _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+
+    interrupted_signal: tuple[int, str] | None = None
+    previous_signal_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_campaign_signal(signum: int, _frame: Any) -> None:
+            sig_name = signal.Signals(signum).name
+            for sig, prev in list(previous_signal_handlers.items()):
+                signal.signal(sig, prev)
+            previous_signal_handlers.clear()
+            raise _CampaignSignalInterrupt(signum, sig_name)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous_signal_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_campaign_signal)
+
+    try:
+        while True:
+            if _explicit_requested_iteration_target_complete(
+                goal_store,
+                iteration_limit=iteration_limit,
+                completed_iterations=len(campaign_state.get("summaries") or []),
+            ):
+                stopped_reason = "explicit local target completion after requested iterations"
+                break
+            if _explicit_requested_duration_target_complete(
+                requested_duration_seconds,
+                _elapsed_wall_time_seconds(),
+            ):
+                stopped_reason = "explicit user requested duration target reached"
+                break
+            if not loop.should_continue():
+                stopped_reason = _campaign_goal_terminal_reason(loop)
+                break
+            disk_check = _check_disk_space_guardrail(
+                memory_path,
+                min_free_gb=args.min_free_disk_gb,
             )
-            _write_campaign_state(memory_path, args.campaign_id, campaign_state)
-            _ensure_task_rotation_state(campaign_state, campaign_tasks, task_rotation)
+            if not disk_check["ok"]:
+                campaign_state.setdefault("resource_guardrail_events", []).append(
+                    {
+                        "type": "disk_space_guardrail",
+                        "iteration": loop.iteration + 1,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        **disk_check,
+                    }
+                )
+                _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                stopped_reason = "insufficient free disk space"
+                break
+
             all_pending_tasks = _pending_campaign_tasks(campaign_tasks, campaign_state)
             tasks = _iteration_tasks(
                 campaign_tasks=campaign_tasks,
@@ -909,406 +1009,343 @@ def main() -> int:
                 parser=parser,
             )
             if not tasks:
-                parser.error(
-                    "campaign task selection produced no runnable tasks after "
-                    "epoch rollover bookkeeping; configure at least one task"
-                )
-
-        pre_regression_enabled = _pre_regression_should_run(
-            regression_plan,
-            iteration=loop.iteration + 1,
-            last_codex_update_summary=last_codex_update_summary,
-            submit_requested=bool(args.submit or args.submit_check),
-            update_policy=update_policy,
-        )
-        pre_full_regression_proof: dict[str, Any] | None = None
-        if pre_regression_enabled:
-            baseline_pre_regression = last_codex_update_summary is None and not (
-                args.submit or args.submit_check
-            )
-            if baseline_pre_regression:
-                _quarantine_known_failed_baseline_snapshots(
-                    memory,
+                _record_task_epoch_rollover_event(
                     campaign_state,
-                    memory_path,
-                    args.campaign_id,
-                    model_scope=agent_model_scope,
+                    iteration=loop.iteration + 1,
                     reason=(
-                        "stable regression snapshot already has a failed last "
-                        "regression run in the current model scope before any "
-                        "active Codex update"
+                        "campaign task selection produced no runnable tasks; "
+                        "recording an epoch rollover and rebuilding the selected "
+                        "task pool because pool exhaustion is not a master-loop "
+                        "stop condition"
                     ),
                 )
-            pre_worktree_fp = _regression_worktree_fingerprint()
-            pre_receipt_path: Path | None = None
-            pre_argv = list(regression_plan["pre"]["argv"])
-            if regression_lane == "full":
-                pre_receipt_path = (
-                    memory_path
-                    / "summaries"
-                    / f"{_safe_campaign_id(args.campaign_id)}_pre_regression_iter_{loop.iteration + 1:03d}.receipt.json"
+                _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                _ensure_task_rotation_state(campaign_state, campaign_tasks, task_rotation)
+                all_pending_tasks = _pending_campaign_tasks(campaign_tasks, campaign_state)
+                tasks = _iteration_tasks(
+                    campaign_tasks=campaign_tasks,
+                    fixed_tasks=_cap_pending_tasks(
+                        _fixed_iteration_task_slice(campaign_tasks, all_pending_tasks),
+                        args.run_task_cap,
+                        parser,
+                    ),
+                    campaign_state=campaign_state,
+                    rotation_plan=task_rotation,
+                    parser=parser,
                 )
-                pre_receipt_path.unlink(missing_ok=True)
-                pre_argv = [*pre_argv, "--receipt-path", str(pre_receipt_path)]
-            pre_result = _run_regression(pre_argv)
-            if pre_result.returncode == 0 and regression_lane == "full":
-                verified_pre_full = _regression_verified_full_evidence(
-                    [pre_result],
-                    receipt_paths=[pre_receipt_path],
-                    lane=regression_lane,
-                    memory=memory,
-                    model_scope=agent_model_scope,
+                if not tasks:
+                    parser.error(
+                        "campaign task selection produced no runnable tasks after "
+                        "epoch rollover bookkeeping; configure at least one task"
+                    )
+
+            pre_regression_enabled = _pre_regression_should_run(
+                regression_plan,
+                iteration=loop.iteration + 1,
+                last_codex_update_summary=last_codex_update_summary,
+                submit_requested=bool(args.submit or args.submit_check),
+                update_policy=update_policy,
+            )
+            pre_full_regression_proof: dict[str, Any] | None = None
+            if pre_regression_enabled:
+                baseline_pre_regression = last_codex_update_summary is None and not (
+                    args.submit or args.submit_check
                 )
-                if verified_pre_full:
-                    pre_full_regression_proof = {
-                        "worktree_fingerprint": pre_worktree_fp,
-                        "model_scope": agent_model_scope,
-                        "verified": True,
-                    }
-            if pre_result.returncode != 0:
-                recovered = False
-                if last_codex_update_summary is not None:
-                    recovered = _recover_from_codex_validation_failure(
-                        loop,
+                if baseline_pre_regression:
+                    _quarantine_known_failed_baseline_snapshots(
                         memory,
                         campaign_state,
                         memory_path,
                         args.campaign_id,
-                        last_codex_update_summary,
-                        status=pre_result.returncode,
-                        failure_marker="codex_update:rolled_back_pre_regression_gate",
+                        model_scope=agent_model_scope,
                         reason=(
-                            "pre-update regression failed with exit code "
-                            f"{pre_result.returncode}; accepted Codex diff "
-                            "failed a stable regression gate before the next "
-                            "iteration"
+                            "stable regression snapshot already has a failed last "
+                            "regression run in the current model scope before any "
+                            "active Codex update"
                         ),
                     )
-                    if recovered:
-                        last_codex_update_summary = None
-                        _record_codex_update_event(
+                pre_worktree_fp = _regression_worktree_fingerprint()
+                pre_receipt_path: Path | None = None
+                pre_argv = list(regression_plan["pre"]["argv"])
+                if regression_lane == "full":
+                    pre_receipt_path = (
+                        memory_path
+                        / "summaries"
+                        / f"{_safe_campaign_id(args.campaign_id)}_pre_regression_iter_{loop.iteration + 1:03d}.receipt.json"
+                    )
+                    pre_receipt_path.unlink(missing_ok=True)
+                    pre_argv = [*pre_argv, "--receipt-path", str(pre_receipt_path)]
+                pre_result = _run_regression(pre_argv)
+                if pre_result.returncode == 0 and regression_lane == "full":
+                    verified_pre_full = _regression_verified_full_evidence(
+                        [pre_result],
+                        receipt_paths=[pre_receipt_path],
+                        lane=regression_lane,
+                        memory=memory,
+                        model_scope=agent_model_scope,
+                    )
+                    if verified_pre_full:
+                        pre_full_regression_proof = {
+                            "worktree_fingerprint": pre_worktree_fp,
+                            "model_scope": agent_model_scope,
+                            "verified": True,
+                        }
+                if pre_result.returncode != 0:
+                    recovered = False
+                    if last_codex_update_summary is not None:
+                        recovered = _recover_from_codex_validation_failure(
+                            loop,
+                            memory,
                             campaign_state,
-                            action="audit",
-                            iteration=loop.iteration + 1,
+                            memory_path,
+                            args.campaign_id,
+                            last_codex_update_summary,
+                            status=pre_result.returncode,
+                            failure_marker="codex_update:rolled_back_pre_regression_gate",
                             reason=(
-                                "rollback cooldown is recorded for audit only and "
-                                "does not block master or Codex update sub-agent "
-                                f"execution; configured cooldown={codex_update_cooldown_audit}"
+                                "pre-update regression failed with exit code "
+                                f"{pre_result.returncode}; accepted Codex diff "
+                                "failed a stable regression gate before the next "
+                                "iteration"
                             ),
                         )
-                elif not (args.submit or args.submit_check):
-                    recovered = _recover_from_baseline_pre_regression_failure(
-                        memory,
-                        campaign_state,
-                        memory_path,
-                        args.campaign_id,
-                        regression_plan["pre"]["argv"],
-                        pre_result,
-                        model_scope=agent_model_scope,
-                        transient_cooldown_seconds=int(
-                            regression_plan.get("transient_cooldown_seconds") or 0
-                        ),
-                        retry_failed_tasks=bool(
-                            regression_plan.get("retry_baseline_failures", False)
-                        ),
-                        reason=(
-                            "pre-update regression failed with exit code "
-                            f"{pre_result.returncode}; no accepted Codex diff "
-                            "was active, so failed stable snapshots were treated "
-                            "as baseline instability instead of a Codex regression"
-                        ),
-                    )
-                if not recovered:
-                    return pre_result.returncode
+                        if recovered:
+                            last_codex_update_summary = None
+                            _record_codex_update_event(
+                                campaign_state,
+                                action="audit",
+                                iteration=loop.iteration + 1,
+                                reason=(
+                                    "rollback cooldown is recorded for audit only and "
+                                    "does not block master or Codex update sub-agent "
+                                    f"execution; configured cooldown={codex_update_cooldown_audit}"
+                                ),
+                            )
+                    elif not (args.submit or args.submit_check):
+                        recovered = _recover_from_baseline_pre_regression_failure(
+                            memory,
+                            campaign_state,
+                            memory_path,
+                            args.campaign_id,
+                            regression_plan["pre"]["argv"],
+                            pre_result,
+                            model_scope=agent_model_scope,
+                            transient_cooldown_seconds=int(
+                                regression_plan.get("transient_cooldown_seconds") or 0
+                            ),
+                            retry_failed_tasks=bool(
+                                regression_plan.get("retry_baseline_failures", False)
+                            ),
+                            reason=(
+                                "pre-update regression failed with exit code "
+                                f"{pre_result.returncode}; no accepted Codex diff "
+                                "was active, so failed stable snapshots were treated "
+                                "as baseline instability instead of a Codex regression"
+                            ),
+                        )
+                    if not recovered:
+                        return pre_result.returncode
 
-        codex_update_enabled = _codex_update_should_run(
-            args,
-            update_policy,
-            next_iteration=loop.iteration + 1,
-            cooldown_audit=codex_update_cooldown_audit,
-        )
-        update_engine = loop.system.update_engine
-        update_run_before = (
-            getattr(update_engine, "_last_run", None)
-            if codex_update_enabled
-            else None
-        )
-        pre_iteration_packet_id = _active_codex_packet_id(campaign_state)
-        if not codex_update_enabled:
-            loop.system.update_engine = None
-
-        summary = loop.run_iteration(
-            tasks=tasks,
-            task_instructions={task_id: "" for task_id in tasks},
-            task_contexts={task_id: {"task_id": task_id} for task_id in tasks},
-            agent_runner=runner,
-            on_trial_recorded=on_trial_recorded,
-            task_concurrency=round_task_concurrency,
-            update_decision=_codex_update_decision(
+            codex_update_enabled = _codex_update_should_run(
+                args,
                 update_policy,
-                campaign_state=campaign_state,
-                memory_path=memory_path,
+                next_iteration=loop.iteration + 1,
+                cooldown_audit=codex_update_cooldown_audit,
+            )
+            update_engine = loop.system.update_engine
+            update_run_before = (
+                getattr(update_engine, "_last_run", None)
+                if codex_update_enabled
+                else None
+            )
+            pre_iteration_packet_id = _active_codex_packet_id(campaign_state)
+            if not codex_update_enabled:
+                loop.system.update_engine = None
+
+            try:
+                summary = loop.run_iteration(
+                    tasks=tasks,
+                    task_instructions={task_id: "" for task_id in tasks},
+                    task_contexts={task_id: {"task_id": task_id} for task_id in tasks},
+                    agent_runner=runner,
+                    on_trial_recorded=on_trial_recorded,
+                    task_concurrency=round_task_concurrency,
+                    update_decision=_codex_update_decision(
+                        update_policy,
+                        campaign_state=campaign_state,
+                        memory_path=memory_path,
+                        campaign_id=args.campaign_id,
+                        provider_fail_fast_policy=provider_fail_fast,
+                    ),
+                    pre_update_hook=_partial_pass_diagnostic_hook(
+                        update_policy,
+                        campaign_state=campaign_state,
+                        memory=memory,
+                        memory_path=memory_path,
+                        campaign_id=args.campaign_id,
+                    ),
+                    stop_after_trial=stop_after_trial,
+                    required_validation_commands=_codex_host_validation_commands(
+                        regression_plan
+                    ),
+                )
+            finally:
+                loop.system.update_engine = update_engine
+            update_run_after = (
+                getattr(update_engine, "_last_run", None)
+                if codex_update_enabled
+                else None
+            )
+            codex_update_diff_path = _accepted_codex_update_diff_path(loop, summary)
+            summary_trials = _load_summary_trials(memory, summary)
+            round_task_concurrency = _maybe_reduce_round_task_concurrency(
+                campaign_state,
+                trials=summary_trials,
+                current_concurrency=round_task_concurrency,
+                policy=rate_limit_concurrency,
+                iteration=loop.iteration,
+                summary_id=summary.summary_id,
+            )
+            frontier_before = copy.deepcopy(current_frontier)
+            current_frontier = update_frontier(
+                current_frontier,
+                trials=summary_trials,
                 campaign_id=args.campaign_id,
-                provider_fail_fast_policy=provider_fail_fast,
-            ),
-            pre_update_hook=_partial_pass_diagnostic_hook(
-                update_policy,
-                campaign_state=campaign_state,
+                model_scope=agent_model_scope,
+                summary_id=summary.summary_id,
+                active_packet_id=pre_iteration_packet_id,
+            )
+            write_frontier(frontier_file, current_frontier)
+            _record_frontier_event(
+                campaign_state,
+                path=frontier_file,
+                model_scope=agent_model_scope,
+                summary_id=summary.summary_id,
+                frontier=current_frontier,
+            )
+            frontier_regression = _frontier_regression_gate(
+                loop=loop,
                 memory=memory,
+                campaign_state=campaign_state,
                 memory_path=memory_path,
                 campaign_id=args.campaign_id,
-            ),
-            stop_after_trial=stop_after_trial,
-            required_validation_commands=_codex_host_validation_commands(
-                regression_plan
-            ),
-        )
-        loop.system.update_engine = update_engine
-        update_run_after = (
-            getattr(update_engine, "_last_run", None)
-            if codex_update_enabled
-            else None
-        )
-        codex_update_diff_path = _accepted_codex_update_diff_path(loop, summary)
-        summary_trials = _load_summary_trials(memory, summary)
-        round_task_concurrency = _maybe_reduce_round_task_concurrency(
-            campaign_state,
-            trials=summary_trials,
-            current_concurrency=round_task_concurrency,
-            policy=rate_limit_concurrency,
-            iteration=loop.iteration,
-            summary_id=summary.summary_id,
-        )
-        frontier_before = copy.deepcopy(current_frontier)
-        current_frontier = update_frontier(
-            current_frontier,
-            trials=summary_trials,
-            campaign_id=args.campaign_id,
-            model_scope=agent_model_scope,
-            summary_id=summary.summary_id,
-            active_packet_id=pre_iteration_packet_id,
-        )
-        write_frontier(frontier_file, current_frontier)
-        _record_frontier_event(
-            campaign_state,
-            path=frontier_file,
-            model_scope=agent_model_scope,
-            summary_id=summary.summary_id,
-            frontier=current_frontier,
-        )
-        frontier_regression = _frontier_regression_gate(
-            loop=loop,
-            memory=memory,
-            campaign_state=campaign_state,
-            memory_path=memory_path,
-            campaign_id=args.campaign_id,
-            summary=summary,
-            frontier=current_frontier,
-            packet_id=pre_iteration_packet_id,
-        )
-        if frontier_regression.get("rollback_applied"):
-            last_codex_update_summary = None
-            _record_codex_update_event(
-                campaign_state,
-                action="audit",
-                iteration=loop.iteration,
-                reason=(
-                    "frontier rollback recorded configured cooldown as audit "
-                    "metadata only; Codex update sub-agent execution is not "
-                    f"blocked by cooldown={codex_update_cooldown_audit}"
-                ),
-            )
-        change_evaluation = _evaluate_pending_change_manifest(
-            loop=loop,
-            memory=memory,
-            campaign_state=campaign_state,
-            memory_path=memory_path,
-            campaign_id=args.campaign_id,
-            summary=summary,
-            trials=summary_trials,
-            frontier_before=frontier_before,
-            update_policy=update_policy,
-        )
-        if change_evaluation and change_evaluation.get("rollback_applied"):
-            last_codex_update_summary = None
-            _record_codex_update_event(
-                campaign_state,
-                action="audit",
-                iteration=loop.iteration,
-                reason=(
-                    "change-evaluation rollback recorded configured cooldown "
-                    "as audit metadata only; Codex update sub-agent execution "
-                    f"is not blocked by cooldown={codex_update_cooldown_audit}"
-                ),
-            )
-        analysis_paths = _write_iteration_analysis_report(
-            memory_path=memory_path,
-            campaign_id=args.campaign_id,
-            summary=summary,
-            trials=summary_trials,
-            campaign_state=campaign_state,
-        )
-        if analysis_paths:
-            campaign_state.setdefault("analysis_reports", []).append(analysis_paths)
-        summaries.append(summary)
-        rollback_conflict = bool(
-            frontier_regression.get("rollback_conflict")
-            or (change_evaluation and change_evaluation.get("rollback_conflict"))
-        )
-        _record_campaign_summary(
-            campaign_state,
-            summary,
-            codex_update_diff_path=codex_update_diff_path,
-            update_last_accepted=not rollback_conflict,
-        )
-        if update_run_after is not None and update_run_after is not update_run_before:
-            _record_codex_update_run_event(
-                campaign_state,
-                iteration=loop.iteration,
                 summary=summary,
-                run=update_run_after,
+                frontier=current_frontier,
+                packet_id=pre_iteration_packet_id,
             )
-            provider_failure = _codex_update_provider_failure(update_run_after)
-            if provider_failure["reason"]:
+            if frontier_regression.get("rollback_applied"):
+                last_codex_update_summary = None
                 _record_codex_update_event(
                     campaign_state,
                     action="audit",
                     iteration=loop.iteration,
                     reason=(
-                        "Codex update sub-agent provider/API failure was recorded "
-                        "as evidence but is not a master-loop stop condition: "
-                        f"{provider_failure['reason']}"
+                        "frontier rollback recorded configured cooldown as audit "
+                        "metadata only; Codex update sub-agent execution is not "
+                        f"blocked by cooldown={codex_update_cooldown_audit}"
                     ),
                 )
-        _advance_task_rotation(campaign_state, task_rotation)
-        _write_campaign_state(memory_path, args.campaign_id, campaign_state)
-        if rollback_conflict:
-            return 1
+            change_evaluation = _evaluate_pending_change_manifest(
+                loop=loop,
+                memory=memory,
+                campaign_state=campaign_state,
+                memory_path=memory_path,
+                campaign_id=args.campaign_id,
+                summary=summary,
+                trials=summary_trials,
+                frontier_before=frontier_before,
+                update_policy=update_policy,
+            )
+            if change_evaluation and change_evaluation.get("rollback_applied"):
+                last_codex_update_summary = None
+                _record_codex_update_event(
+                    campaign_state,
+                    action="audit",
+                    iteration=loop.iteration,
+                    reason=(
+                        "change-evaluation rollback recorded configured cooldown "
+                        "as audit metadata only; Codex update sub-agent execution "
+                        f"is not blocked by cooldown={codex_update_cooldown_audit}"
+                    ),
+                )
+            analysis_paths = _write_iteration_analysis_report(
+                memory_path=memory_path,
+                campaign_id=args.campaign_id,
+                summary=summary,
+                trials=summary_trials,
+                campaign_state=campaign_state,
+            )
+            if analysis_paths:
+                campaign_state.setdefault("analysis_reports", []).append(analysis_paths)
+            summaries.append(summary)
+            rollback_conflict = bool(
+                frontier_regression.get("rollback_conflict")
+                or (change_evaluation and change_evaluation.get("rollback_conflict"))
+            )
+            _record_campaign_summary(
+                campaign_state,
+                summary,
+                codex_update_diff_path=codex_update_diff_path,
+                update_last_accepted=not rollback_conflict,
+            )
+            if update_run_after is not None and update_run_after is not update_run_before:
+                _record_codex_update_run_event(
+                    campaign_state,
+                    iteration=loop.iteration,
+                    summary=summary,
+                    run=update_run_after,
+                )
+                provider_failure = _codex_update_provider_failure(update_run_after)
+                if provider_failure["reason"]:
+                    _record_codex_update_event(
+                        campaign_state,
+                        action="audit",
+                        iteration=loop.iteration,
+                        reason=(
+                            "Codex update sub-agent provider/API failure was recorded "
+                            "as evidence but is not a master-loop stop condition: "
+                            f"{provider_failure['reason']}"
+                        ),
+                    )
+            _advance_task_rotation(campaign_state, task_rotation)
+            _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+            if rollback_conflict:
+                return 1
 
-        # Snapshot pre-update trial IDs BEFORE post-update regression runs so
-        # two-speed candidate validation never pairs against post-update
-        # regression trials written to FileSystemMemory by regression_check.py.
-        pre_post_regression_trial_ids: set[str] | None = (
-            set(memory.list_trials()) if hasattr(memory, "list_trials") else None
-        )
-        post_regression_passed = False
-        iteration_mutated_worktree = bool(
-            summary.patches_applied
-            or frontier_regression.get("rollback_applied")
-            or (change_evaluation and change_evaluation.get("rollback_applied"))
-        )
-        accepted_rollback_target = (
-            _accepted_codex_update_summary(
-                summary,
-                diff_path=codex_update_diff_path,
+            # Snapshot pre-update trial IDs BEFORE post-update regression runs so
+            # two-speed candidate validation never pairs against post-update
+            # regression trials written to FileSystemMemory by regression_check.py.
+            pre_post_regression_trial_ids: set[str] | None = (
+                set(memory.list_trials()) if hasattr(memory, "list_trials") else None
             )
-            if _summary_has_accepted_codex_update(summary)
-            else None
-        )
-        post_regression_ran_and_passed = False
-        if regression_plan["post"]["enabled"] and _summary_has_accepted_codex_update(summary):
-            post_receipt_path: Path | None = None
-            post_argv = list(regression_plan["post"]["argv"])
-            if regression_lane == "full":
-                post_receipt_path = (
-                    memory_path
-                    / "summaries"
-                    / f"{_safe_campaign_id(args.campaign_id)}_post_regression_iter_{loop.iteration:03d}.receipt.json"
-                )
-                post_receipt_path.unlink(missing_ok=True)
-                post_argv = [*post_argv, "--receipt-path", str(post_receipt_path)]
-            post_result = _run_regression(post_argv)
-            if post_result.returncode != 0:
-                recovered = _recover_from_codex_validation_failure(
-                    loop,
-                    memory,
-                    campaign_state,
-                    memory_path,
-                    args.campaign_id,
-                    accepted_rollback_target,
-                    status=post_result.returncode,
-                    failure_marker="codex_update:rolled_back_regression_gate",
-                    reason=(
-                        "post-update regression failed with exit code "
-                        f"{post_result.returncode}; accepted Codex diff is "
-                        "worse than the pre-update validation contract"
-                    ),
-                )
-                if recovered:
-                    _mark_codex_update_rolled_back(
-                        summary,
-                        "codex_update:rolled_back_regression_gate",
-                    )
-                    last_codex_update_summary = None
-                    _record_codex_update_event(
-                        campaign_state,
-                        action="audit",
-                        iteration=loop.iteration,
-                        reason=(
-                            "post-regression rollback recorded configured "
-                            "cooldown as audit metadata only; Codex update "
-                            "sub-agent execution is not blocked by "
-                            f"cooldown={codex_update_cooldown_audit}"
-                        ),
-                    )
-                    _write_campaign_state(memory_path, args.campaign_id, campaign_state)
-                    continue
-                return post_result.returncode
-            pending_status = _validate_pending_regression_snapshots(
-                regression_plan["post"]["argv"],
-                memory,
-                summary,
+            post_regression_passed = False
+            iteration_mutated_worktree = bool(
+                summary.patches_applied
+                or frontier_regression.get("rollback_applied")
+                or (change_evaluation and change_evaluation.get("rollback_applied"))
             )
-            if pending_status != 0:
-                recovered = _recover_from_codex_validation_failure(
-                    loop,
-                    memory,
-                    campaign_state,
-                    memory_path,
-                    args.campaign_id,
-                    accepted_rollback_target,
-                    status=pending_status,
-                    failure_marker="codex_update:rolled_back_pending_regression_gate",
-                    reason=(
-                        "pending post-update regression failed with exit code "
-                        f"{pending_status}; newly captured regression snapshot "
-                        "did not survive the accepted Codex diff"
-                    ),
+            accepted_rollback_target = (
+                _accepted_codex_update_summary(
+                    summary,
+                    diff_path=codex_update_diff_path,
                 )
-                if recovered:
-                    _mark_codex_update_rolled_back(
-                        summary,
-                        "codex_update:rolled_back_pending_regression_gate",
-                    )
-                    last_codex_update_summary = None
-                    _record_codex_update_event(
-                        campaign_state,
-                        action="audit",
-                        iteration=loop.iteration,
-                        reason=(
-                            "pending-regression rollback recorded configured "
-                            "cooldown as audit metadata only; Codex update "
-                            "sub-agent execution is not blocked by "
-                            f"cooldown={codex_update_cooldown_audit}"
-                        ),
-                    )
-                    _write_campaign_state(memory_path, args.campaign_id, campaign_state)
-                    continue
-                return pending_status
-            holdout_result: RegressionRunResult | None = None
-            holdout_receipt_path: Path | None = None
-            if regression_plan["holdout"]["enabled"]:
-                holdout_argv = list(regression_plan["holdout"]["argv"])
+                if _summary_has_accepted_codex_update(summary)
+                else None
+            )
+            post_regression_ran_and_passed = False
+            if regression_plan["post"]["enabled"] and _summary_has_accepted_codex_update(summary):
+                post_receipt_path: Path | None = None
+                post_argv = list(regression_plan["post"]["argv"])
                 if regression_lane == "full":
-                    holdout_receipt_path = (
+                    post_receipt_path = (
                         memory_path
                         / "summaries"
-                        / f"{_safe_campaign_id(args.campaign_id)}_holdout_regression_iter_{loop.iteration:03d}.receipt.json"
+                        / f"{_safe_campaign_id(args.campaign_id)}_post_regression_iter_{loop.iteration:03d}.receipt.json"
                     )
-                    holdout_receipt_path.unlink(missing_ok=True)
-                    holdout_argv = [*holdout_argv, "--receipt-path", str(holdout_receipt_path)]
-                holdout_result = _run_regression(holdout_argv)
-                if holdout_result.returncode != 0:
+                    post_receipt_path.unlink(missing_ok=True)
+                    post_argv = [*post_argv, "--receipt-path", str(post_receipt_path)]
+                post_result = _run_regression(post_argv)
+                if post_result.returncode != 0:
                     recovered = _recover_from_codex_validation_failure(
                         loop,
                         memory,
@@ -1316,20 +1353,18 @@ def main() -> int:
                         memory_path,
                         args.campaign_id,
                         accepted_rollback_target,
-                        status=holdout_result.returncode,
-                        failure_marker="codex_update:rolled_back_holdout_regression_gate",
+                        status=post_result.returncode,
+                        failure_marker="codex_update:rolled_back_regression_gate",
                         reason=(
-                            "held-out regression failed with exit code "
-                            f"{holdout_result.returncode}; accepted Codex diff "
-                            "introduced a regression on the held-out (D_out) split "
-                            "that was hidden from the proposer, indicating "
-                            "overfitting to the shown tasks"
+                            "post-update regression failed with exit code "
+                            f"{post_result.returncode}; accepted Codex diff is "
+                            "worse than the pre-update validation contract"
                         ),
                     )
                     if recovered:
                         _mark_codex_update_rolled_back(
                             summary,
-                            "codex_update:rolled_back_holdout_regression_gate",
+                            "codex_update:rolled_back_regression_gate",
                         )
                         last_codex_update_summary = None
                         _record_codex_update_event(
@@ -1337,199 +1372,314 @@ def main() -> int:
                             action="audit",
                             iteration=loop.iteration,
                             reason=(
-                                "held-out regression rollback recorded configured "
+                                "post-regression rollback recorded configured "
                                 "cooldown as audit metadata only; Codex update "
                                 "sub-agent execution is not blocked by "
                                 f"cooldown={codex_update_cooldown_audit}"
                             ),
                         )
                         _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                        _maybe_run_between_round_docker_cleanup()
                         continue
-                    return holdout_result.returncode
-            post_results = [post_result]
-            post_receipts = [post_receipt_path]
-            if holdout_result is not None:
-                post_results.append(holdout_result)
-                post_receipts.append(holdout_receipt_path)
-            post_regression_passed = _regression_verified_full_evidence(
-                post_results,
-                receipt_paths=post_receipts,
-                lane=regression_lane,
-                memory=memory,
-                model_scope=agent_model_scope,
-            )
-            post_regression_ran_and_passed = True
-        elif (
-            not iteration_mutated_worktree
-            and pre_full_regression_proof is not None
-            and pre_full_regression_proof.get("verified")
-            and pre_full_regression_proof.get("model_scope") == agent_model_scope
-            and bool(pre_full_regression_proof.get("worktree_fingerprint"))
-            and _regression_worktree_fingerprint()
-            == pre_full_regression_proof.get("worktree_fingerprint")
-        ):
-            post_regression_passed = True
-        elif (
-            (args.submit_check or args.submit)
-            and regression_lane == "full"
-            and not iteration_mutated_worktree
-            and not pre_regression_enabled
-            and regression_plan["post"]["enabled"]
-        ):
-            submit_reg_receipt = (
-                memory_path
-                / "summaries"
-                / f"{_safe_campaign_id(args.campaign_id)}_submit_regression_iter_{loop.iteration:03d}.receipt.json"
-            )
-            submit_reg_receipt.unlink(missing_ok=True)
-            base_post_argv = list(
-                regression_plan.get("full_argv") or regression_plan["post"]["argv"]
-            )
-            submit_reg_argv = [
-                *base_post_argv,
-                "--receipt-path",
-                str(submit_reg_receipt),
-            ]
-            submit_reg_result = _run_regression(submit_reg_argv)
-            if submit_reg_result.returncode == 0:
+                    return post_result.returncode
+                pending_status = _validate_pending_regression_snapshots(
+                    regression_plan["post"]["argv"],
+                    memory,
+                    summary,
+                )
+                if pending_status != 0:
+                    recovered = _recover_from_codex_validation_failure(
+                        loop,
+                        memory,
+                        campaign_state,
+                        memory_path,
+                        args.campaign_id,
+                        accepted_rollback_target,
+                        status=pending_status,
+                        failure_marker="codex_update:rolled_back_pending_regression_gate",
+                        reason=(
+                            "pending post-update regression failed with exit code "
+                            f"{pending_status}; newly captured regression snapshot "
+                            "did not survive the accepted Codex diff"
+                        ),
+                    )
+                    if recovered:
+                        _mark_codex_update_rolled_back(
+                            summary,
+                            "codex_update:rolled_back_pending_regression_gate",
+                        )
+                        last_codex_update_summary = None
+                        _record_codex_update_event(
+                            campaign_state,
+                            action="audit",
+                            iteration=loop.iteration,
+                            reason=(
+                                "pending-regression rollback recorded configured "
+                                "cooldown as audit metadata only; Codex update "
+                                "sub-agent execution is not blocked by "
+                                f"cooldown={codex_update_cooldown_audit}"
+                            ),
+                        )
+                        _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                        _maybe_run_between_round_docker_cleanup()
+                        continue
+                    return pending_status
+                holdout_result: RegressionRunResult | None = None
+                holdout_receipt_path: Path | None = None
+                if regression_plan["holdout"]["enabled"]:
+                    holdout_argv = list(regression_plan["holdout"]["argv"])
+                    if regression_lane == "full":
+                        holdout_receipt_path = (
+                            memory_path
+                            / "summaries"
+                            / f"{_safe_campaign_id(args.campaign_id)}_holdout_regression_iter_{loop.iteration:03d}.receipt.json"
+                        )
+                        holdout_receipt_path.unlink(missing_ok=True)
+                        holdout_argv = [*holdout_argv, "--receipt-path", str(holdout_receipt_path)]
+                    holdout_result = _run_regression(holdout_argv)
+                    if holdout_result.returncode != 0:
+                        recovered = _recover_from_codex_validation_failure(
+                            loop,
+                            memory,
+                            campaign_state,
+                            memory_path,
+                            args.campaign_id,
+                            accepted_rollback_target,
+                            status=holdout_result.returncode,
+                            failure_marker="codex_update:rolled_back_holdout_regression_gate",
+                            reason=(
+                                "held-out regression failed with exit code "
+                                f"{holdout_result.returncode}; accepted Codex diff "
+                                "introduced a regression on the held-out (D_out) split "
+                                "that was hidden from the proposer, indicating "
+                                "overfitting to the shown tasks"
+                            ),
+                        )
+                        if recovered:
+                            _mark_codex_update_rolled_back(
+                                summary,
+                                "codex_update:rolled_back_holdout_regression_gate",
+                            )
+                            last_codex_update_summary = None
+                            _record_codex_update_event(
+                                campaign_state,
+                                action="audit",
+                                iteration=loop.iteration,
+                                reason=(
+                                    "held-out regression rollback recorded configured "
+                                    "cooldown as audit metadata only; Codex update "
+                                    "sub-agent execution is not blocked by "
+                                    f"cooldown={codex_update_cooldown_audit}"
+                                ),
+                            )
+                            _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                            _maybe_run_between_round_docker_cleanup()
+                            continue
+                        return holdout_result.returncode
+                post_results = [post_result]
+                post_receipts = [post_receipt_path]
+                if holdout_result is not None:
+                    post_results.append(holdout_result)
+                    post_receipts.append(holdout_receipt_path)
                 post_regression_passed = _regression_verified_full_evidence(
-                    [submit_reg_result],
-                    receipt_paths=[submit_reg_receipt],
+                    post_results,
+                    receipt_paths=post_receipts,
                     lane=regression_lane,
                     memory=memory,
                     model_scope=agent_model_scope,
                 )
-        if (
-            getattr(args, "two_speed_validation", False)
-            and _summary_has_accepted_codex_update(summary)
-        ):
-            two_speed_outcome = _run_campaign_two_speed_validation(
-                loop=loop,
-                memory=memory,
-                campaign_state=campaign_state,
-                memory_path=memory_path,
-                campaign_id=args.campaign_id,
-                summary=summary,
-                all_task_ids=campaign_tasks,
-                agent_runner=runner,
-                model_scope=agent_model_scope,
-                allowed_baseline_trial_ids=pre_post_regression_trial_ids,
-                dataset_path=args.path if not args.dataset else None,
-                diagnostic_slice_size=getattr(
-                    args,
-                    "two_speed_diagnostic_slice_size",
-                    None,
-                ),
-                require_efficiency=bool(
-                    getattr(args, "two_speed_require_efficiency", False)
-                ),
-                holdout_fraction=float(
-                    regression_plan.get("holdout_fraction") or 0.2
-                ),
-                holdout_seed=int(regression_plan.get("holdout_seed") or 0),
-            )
-            if not two_speed_outcome.get("promoted"):
-                post_regression_passed = False
-                recovered = _recover_from_codex_validation_failure(
-                    loop,
-                    memory,
-                    campaign_state,
-                    memory_path,
-                    args.campaign_id,
-                    accepted_rollback_target,
-                    status=1,
-                    failure_marker="codex_update:rolled_back_two_speed_validation_gate",
-                    reason=(
-                        "two-speed validation funnel rejected candidate at stage "
-                        f"{two_speed_outcome.get('stopped_at_stage')}: "
-                        + "; ".join(two_speed_outcome.get("reasons") or [])
-                    ),
+                post_regression_ran_and_passed = True
+            elif (
+                not iteration_mutated_worktree
+                and pre_full_regression_proof is not None
+                and pre_full_regression_proof.get("verified")
+                and pre_full_regression_proof.get("model_scope") == agent_model_scope
+                and bool(pre_full_regression_proof.get("worktree_fingerprint"))
+                and _regression_worktree_fingerprint()
+                == pre_full_regression_proof.get("worktree_fingerprint")
+            ):
+                post_regression_passed = True
+            elif (
+                (args.submit_check or args.submit)
+                and regression_lane == "full"
+                and not iteration_mutated_worktree
+                and not pre_regression_enabled
+                and regression_plan["post"]["enabled"]
+            ):
+                submit_reg_receipt = (
+                    memory_path
+                    / "summaries"
+                    / f"{_safe_campaign_id(args.campaign_id)}_submit_regression_iter_{loop.iteration:03d}.receipt.json"
                 )
-                if recovered:
-                    _mark_codex_update_rolled_back(
-                        summary,
-                        "codex_update:rolled_back_two_speed_validation_gate",
+                submit_reg_receipt.unlink(missing_ok=True)
+                base_post_argv = list(
+                    regression_plan.get("full_argv") or regression_plan["post"]["argv"]
+                )
+                submit_reg_argv = [
+                    *base_post_argv,
+                    "--receipt-path",
+                    str(submit_reg_receipt),
+                ]
+                submit_reg_result = _run_regression(submit_reg_argv)
+                if submit_reg_result.returncode == 0:
+                    post_regression_passed = _regression_verified_full_evidence(
+                        [submit_reg_result],
+                        receipt_paths=[submit_reg_receipt],
+                        lane=regression_lane,
+                        memory=memory,
+                        model_scope=agent_model_scope,
                     )
-                    last_codex_update_summary = None
-                    _write_campaign_state(memory_path, args.campaign_id, campaign_state)
-                    continue
-                return 1
-        if post_regression_ran_and_passed:
-            _mark_pending_regression_snapshots_stable(memory, summary)
-        if _summary_has_accepted_codex_update(summary):
-            last_codex_update_summary = _accepted_codex_update_summary(
-                summary,
-                diff_path=codex_update_diff_path,
-            )
-
-        if args.submit_check or args.submit:
-            submit_result = _submit_after_summary(
-                args=args,
-                trials_config=trials_config,
-                memory=memory,
-                memory_path=memory_path,
-                summary=summary,
-                full_regression_passed=post_regression_passed,
-            )
-            submit_results.append(submit_result)
-            terminal_submit_failure = (
-                submit_result.terminal
-                and submit_result.attempted
-                and not submit_result.submitted
-                and not submit_result.upload_skipped
-            )
-            if args.submit and (not submit_result.eligible or terminal_submit_failure):
-                report = _build_campaign_report_from_state(
-                    campaign_id=args.campaign_id,
-                    tasks=campaign_tasks,
-                    iteration_limit=iteration_limit,
+            if (
+                getattr(args, "two_speed_validation", False)
+                and _summary_has_accepted_codex_update(summary)
+            ):
+                two_speed_outcome = _run_campaign_two_speed_validation(
+                    loop=loop,
+                    memory=memory,
                     campaign_state=campaign_state,
-                    summaries=summaries,
+                    memory_path=memory_path,
+                    campaign_id=args.campaign_id,
+                    summary=summary,
+                    all_task_ids=campaign_tasks,
+                    agent_runner=runner,
+                    model_scope=agent_model_scope,
+                    allowed_baseline_trial_ids=pre_post_regression_trial_ids,
+                    dataset_path=args.path if not args.dataset else None,
+                    diagnostic_slice_size=getattr(
+                        args,
+                        "two_speed_diagnostic_slice_size",
+                        None,
+                    ),
+                    require_efficiency=bool(
+                        getattr(args, "two_speed_require_efficiency", False)
+                    ),
+                    holdout_fraction=float(
+                        regression_plan.get("holdout_fraction") or 0.2
+                    ),
+                    holdout_seed=int(regression_plan.get("holdout_seed") or 0),
+                )
+                if not two_speed_outcome.get("promoted"):
+                    post_regression_passed = False
+                    recovered = _recover_from_codex_validation_failure(
+                        loop,
+                        memory,
+                        campaign_state,
+                        memory_path,
+                        args.campaign_id,
+                        accepted_rollback_target,
+                        status=1,
+                        failure_marker="codex_update:rolled_back_two_speed_validation_gate",
+                        reason=(
+                            "two-speed validation funnel rejected candidate at stage "
+                            f"{two_speed_outcome.get('stopped_at_stage')}: "
+                            + "; ".join(two_speed_outcome.get("reasons") or [])
+                        ),
+                    )
+                    if recovered:
+                        _mark_codex_update_rolled_back(
+                            summary,
+                            "codex_update:rolled_back_two_speed_validation_gate",
+                        )
+                        last_codex_update_summary = None
+                        _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+                        _maybe_run_between_round_docker_cleanup()
+                        continue
+                    return 1
+            if post_regression_ran_and_passed:
+                _mark_pending_regression_snapshots_stable(memory, summary)
+            if _summary_has_accepted_codex_update(summary):
+                last_codex_update_summary = _accepted_codex_update_summary(
+                    summary,
+                    diff_path=codex_update_diff_path,
+                )
+
+            _maybe_run_between_round_docker_cleanup()
+
+            if args.submit_check or args.submit:
+                submit_result = _submit_after_summary(
+                    args=args,
+                    trials_config=trials_config,
                     memory=memory,
                     memory_path=memory_path,
-                    regression_plan=regression_plan,
-                    submit_results=submit_results,
-                    codex_update=args.codex_update,
-                    trials_config=trials_config,
-                    trials_config_path=args.trials_config,
-                    agent_config=agent_config,
-                    update_policy=update_policy,
-                    round_task_concurrency=round_task_concurrency,
-                    task_rotation=task_rotation,
-                    stopped_reason="submit gate failed",
-                    checkpoint=False,
+                    summary=summary,
+                    full_regression_passed=post_regression_passed,
                 )
-                report_path = _write_campaign_report(memory_path, args.campaign_id, report)
-                mission_debug = _write_mission_debug_packet(
-                    args=args,
-                    report=report,
-                    report_path=report_path,
-                    memory_path=memory_path,
+                submit_results.append(submit_result)
+                terminal_submit_failure = (
+                    submit_result.terminal
+                    and submit_result.attempted
+                    and not submit_result.submitted
+                    and not submit_result.upload_skipped
                 )
-                if mission_debug:
-                    report["mission_debug"] = mission_debug
-                    _write_campaign_report(memory_path, args.campaign_id, report)
-                print(json.dumps(report, indent=2))
-                return 1
-            if submit_result.terminal:
-                stopped_reason = "submit terminal action"
+                if args.submit and (not submit_result.eligible or terminal_submit_failure):
+                    report = _build_campaign_report_from_state(
+                        campaign_id=args.campaign_id,
+                        tasks=campaign_tasks,
+                        iteration_limit=iteration_limit,
+                        campaign_state=campaign_state,
+                        summaries=summaries,
+                        memory=memory,
+                        memory_path=memory_path,
+                        regression_plan=regression_plan,
+                        submit_results=submit_results,
+                        codex_update=args.codex_update,
+                        trials_config=trials_config,
+                        trials_config_path=args.trials_config,
+                        agent_config=agent_config,
+                        update_policy=update_policy,
+                        round_task_concurrency=round_task_concurrency,
+                        task_rotation=task_rotation,
+                        stopped_reason="submit gate failed",
+                        checkpoint=False,
+                        requested_duration_seconds=requested_duration_seconds,
+                        elapsed_wall_time_seconds=_elapsed_wall_time_seconds(),
+                    )
+                    report_path = _write_campaign_report(memory_path, args.campaign_id, report)
+                    mission_debug = _write_mission_debug_packet(
+                        args=args,
+                        report=report,
+                        report_path=report_path,
+                        memory_path=memory_path,
+                    )
+                    if mission_debug:
+                        report["mission_debug"] = mission_debug
+                        _write_campaign_report(memory_path, args.campaign_id, report)
+                    print(json.dumps(report, indent=2))
+                    return 1
+                if submit_result.terminal:
+                    stopped_reason = "submit terminal action"
+                    break
+
+            if _guard_convergence_fixed_eval_artifact_complete(
+                args=args,
+                campaign_state=campaign_state,
+                campaign_tasks=campaign_tasks,
+            ):
+                stopped_reason = "guard-convergence fixed evaluation artifact complete"
                 break
+            if _explicit_requested_iteration_target_complete(
+                goal_store,
+                iteration_limit=iteration_limit,
+                completed_iterations=len(campaign_state.get("summaries") or []),
+            ):
+                stopped_reason = "explicit local target completion after requested iterations"
+                break
+            if _explicit_requested_duration_target_complete(
+                requested_duration_seconds,
+                _elapsed_wall_time_seconds(),
+            ):
+                stopped_reason = "explicit user requested duration target reached"
+                break
+    except _CampaignSignalInterrupt as exc:
+        interrupted_signal = (exc.signum, exc.sig_name)
+        stopped_reason = f"external cancellation (signal {exc.sig_name})"
+        _write_campaign_state(memory_path, args.campaign_id, campaign_state)
+    finally:
+        for sig, prev_handler in list(previous_signal_handlers.items()):
+            signal.signal(sig, prev_handler)
+        previous_signal_handlers.clear()
 
-        if _guard_convergence_fixed_eval_artifact_complete(
-            args=args,
-            campaign_state=campaign_state,
-            campaign_tasks=campaign_tasks,
-        ):
-            stopped_reason = "guard-convergence fixed evaluation artifact complete"
-            break
-        if _explicit_requested_iteration_target_complete(
-            goal_store,
-            iteration_limit=iteration_limit,
-            completed_iterations=len(campaign_state.get("summaries") or []),
-        ):
-            stopped_reason = "explicit local target completion after requested iterations"
-            break
-
+    elapsed_wall_time_seconds = _elapsed_wall_time_seconds()
     report = _build_campaign_report(
         campaign_id=args.campaign_id,
         tasks=campaign_tasks,
@@ -1546,8 +1696,10 @@ def main() -> int:
         update_policy=update_policy,
         round_task_concurrency=round_task_concurrency,
         stopped_reason=stopped_reason,
+        requested_duration_seconds=requested_duration_seconds,
+        elapsed_wall_time_seconds=elapsed_wall_time_seconds,
     )
-    if campaign_state.get("completed"):
+    if campaign_state.get("completed") or interrupted_signal is not None:
         report = _build_campaign_report_from_state(
             campaign_id=args.campaign_id,
             tasks=campaign_tasks,
@@ -1567,6 +1719,12 @@ def main() -> int:
             task_rotation=task_rotation,
             stopped_reason=stopped_reason,
             checkpoint=False,
+            requested_duration_seconds=requested_duration_seconds,
+            elapsed_wall_time_seconds=elapsed_wall_time_seconds,
+        )
+    if campaign_state.get("resource_guardrail_events"):
+        report["resource_guardrail_events"] = list(
+            campaign_state["resource_guardrail_events"]
         )
     report_path = _write_campaign_report(memory_path, args.campaign_id, report)
     mission_debug = _write_mission_debug_packet(
@@ -1579,6 +1737,8 @@ def main() -> int:
         report["mission_debug"] = mission_debug
         _write_campaign_report(memory_path, args.campaign_id, report)
     print(json.dumps(report, indent=2))
+    if interrupted_signal is not None:
+        return 128 + interrupted_signal[0]
     return 0
 
 
@@ -3140,21 +3300,244 @@ def _load_trials_config(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _parse_duration_seconds(
+    raw: str | int | float | None,
+    parser: argparse.ArgumentParser | None = None,
+) -> float | None:
+    """Parse an operator-requested duration into positive seconds, or None for unlimited.
+
+    Accepts plain seconds (e.g. '3600') or compound units using d/h/m/s
+    (e.g. '90s', '30m', '2h', '1h30m', '1d'). Empty string or zero means unlimited.
+    """
+
+    def _fail(message: str) -> Any:
+        if parser is not None:
+            parser.error(message)
+        raise ValueError(message)
+
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        _fail("--duration must be a non-negative duration string or number")
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw):
+            _fail(f"--duration must be finite (got {raw!r})")
+        if raw < 0:
+            _fail(f"--duration must be non-negative (got {raw!r})")
+        return None if raw == 0 else float(raw)
+    if not isinstance(raw, str):
+        _fail(f"invalid --duration value: {raw!r}")
+
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("-") or "-" in text:
+        _fail(f"--duration must be non-negative (got {raw!r})")
+    if text.startswith("+"):
+        text = text[1:].strip()
+        if not text:
+            _fail(f"invalid --duration value: {raw!r}")
+
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        value = float(text)
+        if not math.isfinite(value):
+            _fail(f"--duration must be finite (got {raw!r})")
+        return None if value == 0 else value
+
+    compact = re.sub(r"\s+", "", text.lower())
+    multipliers = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
+    token_re = re.compile(r"(\d+(?:\.\d+)?)([dhms])")
+    pos = 0
+    seen_units: set[str] = set()
+    total = 0.0
+    while pos < len(compact):
+        match = token_re.match(compact, pos)
+        if match is None:
+            _fail(
+                f"invalid --duration {raw!r}; expected seconds (e.g. 3600) or "
+                "compound units using d/h/m/s (e.g. 90s, 30m, 2h, 1h30m, 1d)"
+            )
+        amount = float(match.group(1))
+        unit = match.group(2)
+        if unit in seen_units:
+            _fail(f"invalid --duration {raw!r}; duplicate unit {unit!r}")
+        seen_units.add(unit)
+        total += amount * multipliers[unit]
+        pos = match.end()
+
+    if pos == 0 or not math.isfinite(total):
+        _fail(f"invalid --duration {raw!r}")
+    return None if total == 0 else total
+
+
 def _iteration_limit(
     args: argparse.Namespace,
     trials_config: dict[str, Any],
     parser: argparse.ArgumentParser,
+    *,
+    requested_duration_seconds: float | None = None,
 ) -> int | None:
     """Return the requested campaign-round completion target.
 
     A positive value is enforced against persisted round summaries so resumed
     campaigns cannot silently run additional rounds beyond the requested total.
     """
-    configured = trials_config.get("hl_loop", {}).get("max_iterations")
-    limit = args.iterations if args.iterations is not None else configured
-    if limit is None:
+    if args.iterations is not None:
+        limit = int(args.iterations)
+        if limit < 0:
+            parser.error("--iterations must be >= 0 (use 0 for unlimited)")
+        return limit
+
+    effective_duration = requested_duration_seconds
+    if effective_duration is None:
+        raw_duration = getattr(args, "duration", None)
+        if raw_duration is not None:
+            effective_duration = _parse_duration_seconds(raw_duration, parser)
+    if effective_duration is not None and effective_duration > 0:
         return None
-    return int(limit)
+
+    configured = trials_config.get("hl_loop", {}).get("max_iterations")
+    if configured is None:
+        return None
+    limit = int(configured)
+    if limit < 0:
+        parser.error("hl_loop.max_iterations must be >= 0")
+    return limit
+
+
+def _explicit_requested_duration_target_complete(
+    requested_duration_seconds: float | None,
+    elapsed: float,
+) -> bool:
+    """Return True once an explicit operator-requested duration target is reached."""
+    if requested_duration_seconds is None or requested_duration_seconds <= 0:
+        return False
+    return float(elapsed) >= float(requested_duration_seconds)
+
+
+def _existing_ancestor(path: Path) -> Path:
+    try:
+        candidate = path.resolve()
+    except OSError:
+        return Path("/")
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            return Path("/")
+        candidate = parent
+    return candidate
+
+
+def _check_disk_space_guardrail(
+    path: Path,
+    *,
+    min_free_gb: float,
+    max_used_percent: float = 92.0,
+) -> dict[str, Any]:
+    """Check free disk space and usage percentage before starting a campaign round."""
+    if min_free_gb is None or min_free_gb <= 0:
+        return {
+            "enabled": False,
+            "ok": True,
+            "min_free_disk_gb": float(min_free_gb or 0.0),
+            "max_used_percent": float(max_used_percent),
+        }
+
+    root_path = Path("/")
+    targets: list[Path] = [root_path]
+    ancestor = _existing_ancestor(path)
+    try:
+        if os.stat(ancestor).st_dev != os.stat(root_path).st_dev:
+            targets.append(ancestor)
+    except OSError:
+        pass
+
+    checks: list[dict[str, Any]] = []
+    violations: list[str] = []
+    for target in targets:
+        usage = shutil.disk_usage(target)
+        free_gb = usage.free / (1024 ** 3)
+        total_gb = usage.total / (1024 ** 3)
+        effective_total = usage.used + usage.free
+        if effective_total > 0 and effective_total <= usage.total:
+            used_percent = (usage.used / effective_total) * 100.0
+        elif usage.total > 0:
+            used_percent = (usage.used / usage.total) * 100.0
+        else:
+            used_percent = 0.0
+        entry = {
+            "path": str(target),
+            "free_gb": round(free_gb, 3),
+            "total_gb": round(total_gb, 3),
+            "used_percent": round(used_percent, 2),
+        }
+        checks.append(entry)
+        if free_gb < min_free_gb:
+            violations.append(
+                f"{target}: free {free_gb:.2f} GiB < {min_free_gb:.2f} GiB minimum"
+            )
+        if used_percent > max_used_percent:
+            violations.append(
+                f"{target}: usage {used_percent:.1f}% > {max_used_percent:.1f}% maximum"
+            )
+
+    primary = checks[0]
+    return {
+        "enabled": True,
+        "ok": not violations,
+        "path": primary["path"],
+        "free_gb": primary["free_gb"],
+        "total_gb": primary["total_gb"],
+        "used_percent": primary["used_percent"],
+        "min_free_disk_gb": float(min_free_gb),
+        "max_used_percent": float(max_used_percent),
+        "checks": checks,
+        "reason": "; ".join(violations) if violations else "",
+    }
+
+
+def _run_between_round_docker_cleanup(*, iteration: int) -> dict[str, Any]:
+    """Run conservative HL-only stopped container cleanup between rounds (best-effort)."""
+    script_path = Path(__file__).resolve().parent / "docker_cleanup.py"
+    argv = [
+        sys.executable,
+        str(script_path),
+        "--mode",
+        "containers",
+        "--execute",
+    ]
+    event: dict[str, Any] = {
+        "type": "between_round_docker_cleanup",
+        "iteration": iteration,
+        "timestamp": datetime.now(UTC).isoformat(),
+        "command": " ".join(shlex.quote(part) for part in argv),
+        "ok": False,
+        "returncode": None,
+        "error": "",
+    }
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        event["returncode"] = completed.returncode
+        event["ok"] = completed.returncode == 0
+        if completed.returncode != 0:
+            err_detail = (completed.stderr or completed.stdout or "").strip()
+            event["error"] = err_detail[:500]
+            print(
+                f"[warning] between-round docker cleanup failed (exit {completed.returncode}): {event['error']}",
+                file=sys.stderr,
+            )
+    except Exception as exc:  # pragma: no cover - defensive best-effort guard
+        event["error"] = str(exc)
+        print(
+            f"[warning] between-round docker cleanup error: {exc}",
+            file=sys.stderr,
+        )
+    return event
 
 
 def _validate_campaign_mode(
@@ -4089,6 +4472,7 @@ def _resolve_codex_config(
     provider_env_key = None
     provider_wire_api = "responses"
     provider_requires_openai_auth = None
+    model_context_window = None
     models_path = _select_models_config(args.models_config, parser)
     if models_path is not None:
         models = ModelsConfig.from_yaml(models_path)
@@ -4108,6 +4492,27 @@ def _resolve_codex_config(
                 provider_requires_openai_auth = bool(
                     role.extra["codex_requires_openai_auth"]
                 )
+            raw_context_window = getattr(role, "model_context_window", None)
+            if raw_context_window is None and isinstance(
+                getattr(role, "extra", None), Mapping
+            ):
+                raw_context_window = role.extra.get("model_context_window")
+            if raw_context_window is not None:
+                if isinstance(raw_context_window, bool):
+                    parser.error(
+                        "orchestrator.model_context_window must be a positive integer"
+                    )
+                try:
+                    parsed_window = int(raw_context_window)
+                except (TypeError, ValueError):
+                    parser.error(
+                        "orchestrator.model_context_window must be a positive integer"
+                    )
+                if parsed_window <= 0:
+                    parser.error(
+                        "orchestrator.model_context_window must be a positive integer"
+                    )
+                model_context_window = parsed_window
         else:
             codex_home = None
             codex_config_home = None
@@ -4115,7 +4520,7 @@ def _resolve_codex_config(
         codex_home = None
         codex_config_home = None
 
-    return {
+    codex_config: dict[str, Any] = {
         "codex_bin": args.codex_bin or "codex",
         "model": model or "gpt-5.4",
         "sandbox": sandbox or "workspace-write",
@@ -4134,6 +4539,9 @@ def _resolve_codex_config(
             else bool(args.codex_allow_dirty_baseline)
         ),
     }
+    if model_context_window is not None:
+        codex_config["model_context_window"] = model_context_window
+    return codex_config
 
 
 def _goal_plan(
@@ -11036,6 +11444,8 @@ def _build_campaign_report(
     round_task_concurrency: int = 1,
     stopped_reason: str = "",
     include_task_results: bool = True,
+    requested_duration_seconds: float | None = None,
+    elapsed_wall_time_seconds: float | None = None,
 ) -> dict[str, Any]:
     score_history = []
     patch_lineage = []
@@ -11078,6 +11488,12 @@ def _build_campaign_report(
         "campaign_id": campaign_id,
         "iterations_requested_audit": iteration_limit,
         "iterations_completed": len(summaries),
+        "requested_duration_seconds": requested_duration_seconds,
+        "elapsed_wall_time_seconds": (
+            round(float(elapsed_wall_time_seconds), 3)
+            if elapsed_wall_time_seconds is not None
+            else None
+        ),
         "loop_limit_contract": _loop_limit_contract(
             iteration_limit=iteration_limit,
             trials_config=trials_config,
@@ -11085,6 +11501,7 @@ def _build_campaign_report(
             requested_iterations_stop=bool(
                 iteration_limit is not None and iteration_limit > 0
             ),
+            requested_duration_seconds=requested_duration_seconds,
         ),
         "stopped_reason": stopped_reason,
         "codex_update": codex_update,
@@ -11132,6 +11549,7 @@ def _loop_limit_contract(
     goal_plan: dict[str, Any] | None = None,
     update_policy: dict[str, Any] | None = None,
     requested_iterations_stop: bool | None = None,
+    requested_duration_seconds: float | None = None,
 ) -> dict[str, Any]:
     from hl.loop_limits import (
         base_loop_limit_contract,
@@ -11159,6 +11577,17 @@ def _loop_limit_contract(
         requested_iterations_stop
         and requested_iterations_audit is not None
         and requested_iterations_audit > 0
+    )
+    explicit_duration_seconds = requested_duration_seconds
+    if explicit_duration_seconds is None and args is not None:
+        raw_duration = getattr(args, "duration", None)
+        if raw_duration is not None:
+            try:
+                explicit_duration_seconds = _parse_duration_seconds(raw_duration)
+            except ValueError:
+                explicit_duration_seconds = None
+    requested_duration_stop_condition = bool(
+        explicit_duration_seconds is not None and explicit_duration_seconds > 0
     )
     selection_config = _task_selection_config(trials_config or {})
     requested_random_count = (
@@ -11252,6 +11681,8 @@ def _loop_limit_contract(
             "requested_iterations_completion_condition": (
                 requested_iterations_stop_condition
             ),
+            "requested_duration_seconds": explicit_duration_seconds,
+            "requested_duration_stop_condition": requested_duration_stop_condition,
             "plateau_patience_audit_only": requested_patience,
             "infra_retry_unbounded_by_attempt_count": True,
             "max_tasks_audit_only": (
@@ -11286,6 +11717,11 @@ def _loop_limit_contract(
                 *(
                     ["explicit requested campaign rounds are fully persisted"]
                     if requested_iterations_stop_condition
+                    else []
+                ),
+                *(
+                    ["explicit user requested duration target reached"]
+                    if requested_duration_stop_condition
                     else []
                 ),
                 "explicit one-shot submit terminal action after submit gate handling",
@@ -11394,6 +11830,8 @@ def _build_campaign_report_from_state(
     task_rotation: dict[str, Any] | None = None,
     stopped_reason: str,
     checkpoint: bool,
+    requested_duration_seconds: float | None = None,
+    elapsed_wall_time_seconds: float | None = None,
 ) -> dict[str, Any]:
     from bench.scoring import Scoring
 
@@ -11424,6 +11862,8 @@ def _build_campaign_report_from_state(
         round_task_concurrency=round_task_concurrency,
         stopped_reason=stopped_reason,
         include_task_results=not checkpoint,
+        requested_duration_seconds=requested_duration_seconds,
+        elapsed_wall_time_seconds=elapsed_wall_time_seconds,
     )
     state_summaries = _campaign_state_summaries(campaign_state)
     if state_summaries:

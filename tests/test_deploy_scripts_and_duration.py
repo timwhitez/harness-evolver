@@ -1,0 +1,1095 @@
+"""Tests for campaign duration targets, signal/disk/docker guardrails, run_hl.sh, and cleanup_hl.sh."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hl.goals import GoalStore
+from hl.types import TaskDifficulty, TaskDomain, TrialResult, TrialStatus, TrialSummary
+import scripts.run_campaign as run_campaign
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_minimal_models_yaml(path: Path, *, orchestrator_context_window: int | None = None) -> None:
+    extra_block = ""
+    if orchestrator_context_window is not None:
+        extra_block = f"""
+  orchestrator:
+    runner: codex
+    model: MiniMax-M4
+    reasoning:
+      effort: max
+    sandbox: danger-full-access
+    extra:
+      codex_provider: minimax
+      codex_wire_api: responses
+      model_context_window: {orchestrator_context_window}
+"""
+    path.write_text(
+        f"""
+roles:
+  worker:
+    provider: openai_compatible
+    base_url: http://127.0.0.1:8000/v1
+    api_key_env: TEST_API_KEY
+    model: test-model
+    reasoning:
+      effort: none
+{extra_block}
+"""
+    )
+
+
+def _write_task_catalog(root: Path, count: int = 6) -> Path:
+    dataset_dir = root / "terminal-bench"
+    for idx in range(1, count + 1):
+        task_dir = dataset_dir / f"task-{idx:02d}"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "task.toml").write_text(
+            '[metadata]\n'
+            'difficulty = "easy"\n'
+            'category = "software-engineering"\n'
+        )
+        (task_dir / "instruction.md").write_text(f"Solve task-{idx:02d}\n")
+    return dataset_dir
+
+
+# ---------------------------------------------------------------------------
+# 1. Duration parsing & iteration limit behavior
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("0", None),
+        ("0s", None),
+        ("0m", None),
+        ("0h0m0s", None),
+        (0, None),
+        (0.0, None),
+        ("3600", 3600.0),
+        (3600, 3600.0),
+        ("0.5", 0.5),
+        ("90s", 90.0),
+        ("0.5s", 0.5),
+        ("30m", 1800.0),
+        ("2h", 7200.0),
+        ("1h30m", 5400.0),
+        ("1d", 86400.0),
+        ("1d2h3m4s", 93784.0),
+        ("1.5h", 5400.0),
+        ("2H 30M", 9000.0),
+    ],
+)
+def test_parse_duration_seconds_valid_values(raw, expected):
+    assert run_campaign._parse_duration_seconds(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "-1",
+        "-30m",
+        "-0",
+        "-0.5",
+        -5,
+        "1h-30m",
+        "abc",
+        "10x",
+        "1h2h",
+        "h",
+        "1.2.3s",
+        True,
+        float("inf"),
+        float("nan"),
+    ],
+)
+def test_parse_duration_seconds_rejects_invalid_and_negative(raw):
+    with pytest.raises(ValueError):
+        run_campaign._parse_duration_seconds(raw)
+
+
+def test_iteration_limit_rejects_negative_and_ignores_config_when_duration_set():
+    parser = argparse.ArgumentParser(prog="run_campaign.py")
+    trials_config = {"hl_loop": {"max_iterations": 7}}
+
+    # Negative --iterations rejected cleanly
+    with pytest.raises(SystemExit) as exc_info:
+        run_campaign._iteration_limit(
+            SimpleNamespace(iterations=-1, duration=None),
+            trials_config,
+            parser,
+        )
+    assert exc_info.value.code == 2
+
+    # 0 preserved as unlimited
+    assert (
+        run_campaign._iteration_limit(
+            SimpleNamespace(iterations=0, duration=None),
+            trials_config,
+            parser,
+        )
+        == 0
+    )
+
+    # Without --duration, falls back to trials_config.hl_loop.max_iterations
+    assert (
+        run_campaign._iteration_limit(
+            SimpleNamespace(iterations=None, duration=None),
+            trials_config,
+            parser,
+        )
+        == 7
+    )
+
+    # With --duration set and --iterations None, ignores trials_config.hl_loop.max_iterations
+    assert (
+        run_campaign._iteration_limit(
+            SimpleNamespace(iterations=None, duration="30m"),
+            trials_config,
+            parser,
+            requested_duration_seconds=1800.0,
+        )
+        is None
+    )
+
+    # Explicit --iterations still honored alongside --duration
+    assert (
+        run_campaign._iteration_limit(
+            SimpleNamespace(iterations=4, duration="30m"),
+            trials_config,
+            parser,
+            requested_duration_seconds=1800.0,
+        )
+        == 4
+    )
+
+
+def test_explicit_requested_duration_target_complete():
+    assert run_campaign._explicit_requested_duration_target_complete(None, 9999.0) is False
+    assert run_campaign._explicit_requested_duration_target_complete(0.0, 9999.0) is False
+    assert run_campaign._explicit_requested_duration_target_complete(60.0, 59.9) is False
+    assert run_campaign._explicit_requested_duration_target_complete(60.0, 60.0) is True
+    assert run_campaign._explicit_requested_duration_target_complete(60.0, 75.5) is True
+
+
+def test_cli_tasks_per_iteration_alias_and_negative_iterations_error(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    models_path = tmp_path / "models.yaml"
+    _write_minimal_models_yaml(models_path)
+    env_path = tmp_path / ".env"
+    env_path.write_text("TEST_API_KEY=\n")
+    dataset_dir = _write_task_catalog(tmp_path, count=6)
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/run_campaign.py",
+            "--path",
+            str(dataset_dir),
+            "--task-selection",
+            "random",
+            "--tasks-per-iteration",
+            "3",
+            "--duration",
+            "1h30m",
+            "--dry-run",
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--memory-path",
+            str(tmp_path / "trials"),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert len(payload["pending_tasks"]) == 3
+    assert payload["requested_duration_seconds"] == 5400.0
+    assert payload["elapsed_wall_time_seconds"] == 0.0
+    assert payload["duration_stop_condition"] is True
+    assert payload["iterations_requested_audit"] is None
+    assert payload["iterations_stop_condition"] is False
+    assert payload["loop_limit_contract"]["all_loops"]["time_limit_stop_condition"] is False
+    assert payload["loop_limit_contract"]["master_loop"]["time_limit_stop_condition"] is False
+    assert payload["loop_limit_contract"]["goal_budgets"]["wall_time_budget_stop_condition"] is False
+
+    # Negative --iterations exits with code 2
+    bad_iter = subprocess.run(
+        [
+            sys.executable,
+            "scripts/run_campaign.py",
+            "--task",
+            "fix-git",
+            "--iterations",
+            "-2",
+            "--dry-run",
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--memory-path",
+            str(tmp_path / "trials"),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_iter.returncode == 2
+    assert "--iterations" in bad_iter.stderr
+
+    # Invalid --duration exits with code 2
+    bad_dur = subprocess.run(
+        [
+            sys.executable,
+            "scripts/run_campaign.py",
+            "--task",
+            "fix-git",
+            "--duration",
+            "-10m",
+            "--dry-run",
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--memory-path",
+            str(tmp_path / "trials"),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_dur.returncode == 2
+    assert "--duration" in bad_dur.stderr
+
+
+# ---------------------------------------------------------------------------
+# 2. Campaign runtime behaviors: duration exit, disk guardrail, SIGTERM,
+#    between-round docker cleanup, model_context_window forwarding
+# ---------------------------------------------------------------------------
+
+
+def _setup_inprocess_campaign_mocks(
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    extra_argv: list[str],
+    on_run_iteration,
+    orchestrator_context_window: int | None = None,
+):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    models_path = tmp_path / "models.yaml"
+    _write_minimal_models_yaml(
+        models_path,
+        orchestrator_context_window=orchestrator_context_window,
+    )
+    env_path = tmp_path / ".env"
+    env_path.write_text("TEST_API_KEY=dummy-test-value\n")
+    trials_path = tmp_path / "trials.yaml"
+    trials_path.write_text(
+        """
+hl_loop:
+  max_iterations: 50
+goal:
+  objective: "Improve TerminalBench harness score"
+  status: active
+  token_budget: 10000000
+  token_budget_scope: iteration
+  wall_time_budget_seconds: null
+"""
+    )
+    memory_path = tmp_path / "trials"
+
+    class FakeHLLoop:
+        def __init__(self, memory, goal_store=None, campaign_id="local"):
+            self.memory = memory
+            self.goal_store = goal_store
+            self.campaign_id = campaign_id
+            self.iteration = 0
+            self.max_iterations = None
+            self.patience = None
+            self.min_improvement = 0.01
+            self.resumed_summary_ids = {}
+            self.regression_holdout_fraction = 0.0
+            self.regression_holdout_seed = 0
+            self._update_engine = None
+            self.system = SimpleNamespace(
+                update_engine=None,
+                set_update_engine=self._set_update_engine,
+            )
+
+        def _set_update_engine(self, engine):
+            self._update_engine = engine
+            self.system.update_engine = engine
+
+        def should_continue(self) -> bool:
+            if self.goal_store is not None:
+                goal = self.goal_store.get_goal()
+                if goal is not None and goal.status in {"complete", "stopped"}:
+                    return False
+            return True
+
+        def run_iteration(self, **kwargs):
+            self.iteration += 1
+            return on_run_iteration(self, **kwargs)
+
+    import hl.loop as hl_loop_mod
+    import scripts.run_trial as run_trial_mod
+
+    monkeypatch.setattr(hl_loop_mod, "HLLoop", FakeHLLoop)
+    monkeypatch.setattr(run_trial_mod, "_require_worker_api_key", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scripts/run_campaign.py",
+            "--task",
+            "task-alpha",
+            "--campaign-id",
+            "test-camp",
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--trials-config",
+            str(trials_path),
+            "--memory-path",
+            str(memory_path),
+            "--skip-network-preflight",
+            "--regression-lane",
+            "none",
+            *extra_argv,
+        ],
+    )
+    return memory_path
+
+
+def _make_passed_trial_and_summary(loop, *, on_trial_recorded=None):
+    trial = TrialResult(
+        trial_id=f"task-alpha__iter{loop.iteration}",
+        task_id="task-alpha",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.EASY,
+        status=TrialStatus.PASSED,
+        score=1.0,
+        verified=True,
+    )
+    loop.memory.record_trial(trial)
+    summary = TrialSummary(
+        summary_id=f"summary_{loop.iteration:03d}",
+        trial_ids=[trial.trial_id],
+        total_tasks=1,
+        passed=1,
+        overall_score=1.0,
+    )
+    loop.memory.record_summary(summary)
+    if on_trial_recorded is not None:
+        on_trial_recorded(trial=trial, iteration=loop.iteration, summary_id=summary.summary_id)
+    return summary
+
+
+def test_duration_stops_cleanly_at_round_boundary_and_keeps_goal_active(
+    monkeypatch, tmp_path, capsys
+):
+    fake_clock = [1000.0]
+    monkeypatch.setattr(run_campaign.time, "monotonic", lambda: fake_clock[0])
+
+    rounds_completed: list[int] = []
+
+    def on_run_iteration(loop, **kwargs):
+        # Advance clock by 40s per round; duration target is 60s, so round 1 (40s)
+        # continues, round 2 finishes completely (80s >= 60s) and stops at round boundary.
+        fake_clock[0] += 40.0
+        rounds_completed.append(loop.iteration)
+        return _make_passed_trial_and_summary(
+            loop,
+            on_trial_recorded=kwargs.get("on_trial_recorded"),
+        )
+
+    memory_path = _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path,
+        extra_argv=["--duration", "60s", "--min-free-disk-gb", "0"],
+        on_run_iteration=on_run_iteration,
+    )
+
+    exit_code = run_campaign.main()
+    assert exit_code == 0
+    assert rounds_completed == [1, 2]
+
+    stdout = capsys.readouterr().out
+    report = json.loads(stdout)
+    assert report["stopped_reason"] == "explicit user requested duration target reached"
+    assert report["requested_duration_seconds"] == 60.0
+    assert report["elapsed_wall_time_seconds"] == 80.0
+    assert report["iterations_completed"] == 2
+    assert report["iterations_requested_audit"] is None
+
+    # Generic goal must stay active (duration target is not goal completion)
+    goal = GoalStore(memory_path / "goals" / "test-camp.json").get_goal()
+    assert goal is not None
+    assert goal.status == "active"
+
+    # Loop-limit contract keeps time_limit_stop_condition / wall_time_budget_stop_condition False
+    contract = report["loop_limit_contract"]
+    assert contract["all_loops"]["time_limit_stop_condition"] is False
+    assert contract["master_loop"]["time_limit_stop_condition"] is False
+    assert contract["goal_budgets"]["wall_time_budget_stop_condition"] is False
+
+
+def test_duration_checked_at_loop_entry_and_sigint_exits_130(monkeypatch, tmp_path, capsys):
+    # Loop entry check: if elapsed already >= requested duration before round 1 starts,
+    # stops cleanly before invoking any round.
+    ticks = iter([100.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr(run_campaign.time, "monotonic", lambda: next(ticks, 200.0))
+    ran: list[int] = []
+    _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path / "entry",
+        extra_argv=["--duration", "60s", "--min-free-disk-gb", "0"],
+        on_run_iteration=lambda loop, **kw: ran.append(loop.iteration),
+    )
+    assert run_campaign.main() == 0
+    assert ran == []
+    entry_report = json.loads(capsys.readouterr().out)
+    assert entry_report["stopped_reason"] == "explicit user requested duration target reached"
+    assert entry_report["requested_duration_seconds"] == 60.0
+    assert entry_report["iterations_completed"] == 0
+
+    # SIGINT flushes state/report and exits 130
+    def interrupt_sigint(loop, **kwargs):
+        os.kill(os.getpid(), signal.SIGINT)
+        raise AssertionError("SIGINT should have interrupted")
+
+    monkeypatch.setattr(run_campaign.time, "monotonic", lambda: 10.0)
+    _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path / "sigint",
+        extra_argv=["--iterations", "3", "--min-free-disk-gb", "0"],
+        on_run_iteration=interrupt_sigint,
+    )
+    assert run_campaign.main() == 128 + signal.SIGINT
+    sigint_report = json.loads(capsys.readouterr().out)
+    assert sigint_report["stopped_reason"] == "external cancellation (signal SIGINT)"
+
+
+def test_between_round_docker_cleanup_failure_logs_warning_and_continues(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(
+        run_campaign.subprocess,
+        "run",
+        lambda argv, **kw: SimpleNamespace(returncode=1, stdout="", stderr="docker daemon busy"),
+    )
+    _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path,
+        extra_argv=[
+            "--iterations",
+            "1",
+            "--min-free-disk-gb",
+            "0",
+            "--docker-cleanup-between-rounds",
+        ],
+        on_run_iteration=lambda loop, **kw: _make_passed_trial_and_summary(
+            loop, on_trial_recorded=kw.get("on_trial_recorded")
+        ),
+    )
+    assert run_campaign.main() == 0
+    captured = capsys.readouterr()
+    assert "between-round docker cleanup failed" in captured.err
+    report = json.loads(captured.out)
+    assert report["iterations_completed"] == 1
+    assert report["resource_guardrail_events"][0]["ok"] is False
+
+
+def test_disk_space_guardrail_unit_and_campaign_stop(monkeypatch, tmp_path, capsys):
+    # Disabled when <= 0
+    disabled = run_campaign._check_disk_space_guardrail(tmp_path, min_free_gb=0.0)
+    assert disabled["enabled"] is False
+    assert disabled["ok"] is True
+
+    # Low free GiB fails
+    gib = 1024**3
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * gib, 85 * gib, 15 * gib),
+    )
+    low_free = run_campaign._check_disk_space_guardrail(tmp_path, min_free_gb=25.0)
+    assert low_free["ok"] is False
+    assert "free" in low_free["reason"]
+
+    # High used% (> 92%) fails even if free GiB >= 25
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(1000 * gib, 930 * gib, 70 * gib),
+    )
+    high_pct = run_campaign._check_disk_space_guardrail(tmp_path, min_free_gb=25.0)
+    assert high_pct["ok"] is False
+    assert "92.0%" in high_pct["reason"]
+
+    # Healthy disk passes (e.g. 87% used, 122 GiB free)
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(937 * gib, 815 * gib, 122 * gib),
+    )
+    healthy = run_campaign._check_disk_space_guardrail(tmp_path, min_free_gb=25.0)
+    assert healthy["ok"] is True
+
+    # In-process campaign stops cleanly before running any task when disk guardrail violated
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * gib, 90 * gib, 10 * gib),
+    )
+    invoked = []
+
+    def should_not_run(loop, **kwargs):
+        invoked.append(loop.iteration)
+        return _make_passed_trial_and_summary(loop)
+
+    memory_path = _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path,
+        extra_argv=["--iterations", "3", "--min-free-disk-gb", "25"],
+        on_run_iteration=should_not_run,
+    )
+    exit_code = run_campaign.main()
+    assert exit_code == 0
+    assert invoked == []
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["stopped_reason"] == "insufficient free disk space"
+    assert report["iterations_completed"] == 0
+    assert report["resource_guardrail_events"][0]["type"] == "disk_space_guardrail"
+    assert (memory_path / "summaries" / "test-camp_campaign.json").exists()
+    assert (memory_path / "summaries" / "test-camp_campaign_state.json").exists()
+
+
+def test_sigterm_flushes_state_report_and_restores_handlers(monkeypatch, tmp_path, capsys):
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+    orig_sigint = signal.getsignal(signal.SIGINT)
+
+    def interrupt_on_round_2(loop, **kwargs):
+        if loop.iteration == 1:
+            return _make_passed_trial_and_summary(
+                loop,
+                on_trial_recorded=kwargs.get("on_trial_recorded"),
+            )
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("SIGTERM should have interrupted round 2")
+
+    memory_path = _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path,
+        extra_argv=["--iterations", "5", "--min-free-disk-gb", "0"],
+        on_run_iteration=interrupt_on_round_2,
+    )
+
+    exit_code = run_campaign.main()
+    assert exit_code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) == orig_sigterm
+    assert signal.getsignal(signal.SIGINT) == orig_sigint
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["stopped_reason"] == "external cancellation (signal SIGTERM)"
+    assert report["iterations_completed"] == 1
+    persisted = json.loads((memory_path / "summaries" / "test-camp_campaign.json").read_text())
+    assert persisted["stopped_reason"] == "external cancellation (signal SIGTERM)"
+    assert (memory_path / "summaries" / "test-camp_campaign_state.json").exists()
+
+
+def test_between_round_docker_cleanup_runs_hl_containers_only(monkeypatch, tmp_path, capsys):
+    cleanup_calls: list[list[str]] = []
+
+    def fake_subprocess_run(argv, **kwargs):
+        cleanup_calls.append(list(argv))
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(run_campaign.subprocess, "run", fake_subprocess_run)
+
+    def on_run_iteration(loop, **kwargs):
+        return _make_passed_trial_and_summary(
+            loop,
+            on_trial_recorded=kwargs.get("on_trial_recorded"),
+        )
+
+    _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path,
+        extra_argv=[
+            "--iterations",
+            "2",
+            "--min-free-disk-gb",
+            "0",
+            "--docker-cleanup-between-rounds",
+        ],
+        on_run_iteration=on_run_iteration,
+    )
+
+    exit_code = run_campaign.main()
+    assert exit_code == 0
+    _ = capsys.readouterr()
+
+    docker_calls = [cmd for cmd in cleanup_calls if any("docker_cleanup.py" in part for part in cmd)]
+    assert len(docker_calls) == 2
+    for cmd in docker_calls:
+        assert "--mode" in cmd
+        assert cmd[cmd.index("--mode") + 1] == "containers"
+        assert "--execute" in cmd
+        assert "--volumes" not in cmd
+        assert "volume" not in " ".join(cmd)
+
+
+def test_model_context_window_forwarded_only_when_codex_engine_accepts_it(
+    monkeypatch, tmp_path, capsys
+):
+    import meta.codex_update as codex_update_mod
+
+    captured_with: list[dict] = []
+    captured_without: list[dict] = []
+
+    class EngineWithContextWindow:
+        def __init__(self, *, model_context_window=None, **kwargs):
+            captured_with.append({"model_context_window": model_context_window, **kwargs})
+
+    class EngineWithoutContextWindow:
+        def __init__(
+            self,
+            *,
+            repo_root=None,
+            codex_bin=None,
+            model=None,
+            sandbox=None,
+            reasoning_effort=None,
+            provider_name=None,
+            provider_base_url=None,
+            provider_env_key=None,
+            provider_wire_api=None,
+            provider_requires_openai_auth=None,
+            codex_home=None,
+            codex_config_home=None,
+            timeout_seconds=None,
+            allow_dirty_baseline=False,
+            events_dir=None,
+            dry_run=False,
+            env_file=None,
+            goal_store=None,
+        ):
+            captured_without.append({"model": model})
+
+    def stop_after_one(loop, **kwargs):
+        return _make_passed_trial_and_summary(
+            loop,
+            on_trial_recorded=kwargs.get("on_trial_recorded"),
+        )
+
+    # Case 1: Engine accepts model_context_window -> forwarded
+    monkeypatch.setattr(codex_update_mod, "CodexUpdateEngine", EngineWithContextWindow)
+    _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path / "with_cw",
+        extra_argv=["--iterations", "1", "--codex-update", "--min-free-disk-gb", "0"],
+        on_run_iteration=stop_after_one,
+        orchestrator_context_window=500000,
+    )
+    assert run_campaign.main() == 0
+    _ = capsys.readouterr()
+    assert len(captured_with) == 1
+    assert captured_with[0]["model_context_window"] == 500000
+
+    # Case 2: Engine does NOT accept model_context_window -> omitted cleanly (no TypeError)
+    monkeypatch.setattr(codex_update_mod, "CodexUpdateEngine", EngineWithoutContextWindow)
+    _setup_inprocess_campaign_mocks(
+        monkeypatch,
+        tmp_path / "without_cw",
+        extra_argv=["--iterations", "1", "--codex-update", "--min-free-disk-gb", "0"],
+        on_run_iteration=stop_after_one,
+        orchestrator_context_window=500000,
+    )
+    assert run_campaign.main() == 0
+    _ = capsys.readouterr()
+    assert len(captured_without) == 1
+    assert captured_without[0]["model"] == "MiniMax-M4"
+
+
+# ---------------------------------------------------------------------------
+# 3. run_hl.sh CLI, preflight, resource guardrails, and all 3 modes (--dry-run)
+# ---------------------------------------------------------------------------
+
+
+def _run_hl_dry_run(tmp_path: Path, args: list[str], *, extra_env: dict[str, str] | None = None):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    models_path = tmp_path / "models.yaml"
+    if not models_path.exists():
+        _write_minimal_models_yaml(models_path)
+    env_path = tmp_path / ".env.local"
+    secret_sentinel = "dummy-sentinel-never-echo-9876543210"
+    if not env_path.exists():
+        env_path.write_text(f"TEST_API_KEY={secret_sentinel}\n")
+    dataset_dir = tmp_path / "terminal-bench"
+    if not dataset_dir.exists():
+        _write_task_catalog(tmp_path, count=6)
+
+    env = os.environ.copy()
+    env["HL_PYTHON"] = sys.executable
+    if extra_env:
+        env.update(extra_env)
+
+    completed = subprocess.run(
+        [
+            str(REPO_ROOT / "run_hl.sh"),
+            *args,
+            "--dry-run",
+            "--",
+            "--path",
+            str(dataset_dir),
+            "--models-config",
+            str(models_path),
+            "--env-file",
+            str(env_path),
+            "--memory-path",
+            str(tmp_path / "trials"),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert secret_sentinel not in completed.stdout
+    assert secret_sentinel not in completed.stderr
+    return completed
+
+
+def test_run_hl_sh_is_executable_and_validates_args():
+    script = REPO_ROOT / "run_hl.sh"
+    assert script.is_file()
+    assert os.access(script, os.X_OK)
+
+    help_proc = subprocess.run([str(script), "--help"], capture_output=True, text=True, check=False)
+    assert help_proc.returncode == 0
+    assert "-i, --iterations" in help_proc.stdout
+    assert "-t, --duration" in help_proc.stdout
+
+    # Hard cap concurrency <= 2
+    bad_j = subprocess.run([str(script), "-j", "3", "--dry-run"], capture_output=True, text=True, check=False)
+    assert bad_j.returncode == 2
+    assert "cap" in bad_j.stderr.lower()
+
+    # Negative iterations rejected
+    bad_i = subprocess.run([str(script), "-i", "-1", "--dry-run"], capture_output=True, text=True, check=False)
+    assert bad_i.returncode == 2
+
+    # Non-positive tasks-per-iteration rejected
+    bad_n = subprocess.run([str(script), "-n", "0", "--dry-run"], capture_output=True, text=True, check=False)
+    assert bad_n.returncode == 2
+
+    # Unknown option rejected
+    bad_opt = subprocess.run([str(script), "--unknown-flag"], capture_output=True, text=True, check=False)
+    assert bad_opt.returncode == 2
+
+
+def test_run_hl_sh_dry_run_all_three_modes_and_resource_guardrails(tmp_path):
+    # Mode 1: Default unlimited (iterations=0, duration=None, token/wall-time budgets cleared)
+    unlimited = _run_hl_dry_run(tmp_path, [])
+    assert unlimited.returncode == 0, unlimited.stderr
+    payload_unlimited = json.loads(unlimited.stdout)
+    assert payload_unlimited["iterations_requested_audit"] == 0
+    assert payload_unlimited["iterations_stop_condition"] is False
+    assert payload_unlimited["requested_duration_seconds"] is None
+    assert payload_unlimited["duration_stop_condition"] is False
+    assert payload_unlimited["codex_update"] is True
+    assert payload_unlimited["docker_cleanup_between_rounds"] is True
+    assert payload_unlimited["min_free_disk_gb"] == 25.0
+    assert payload_unlimited["round_task_concurrency"] == 1
+    assert payload_unlimited["task_rotation"]["enabled"] is True
+    assert len(payload_unlimited["pending_tasks"]) == 5
+    assert payload_unlimited["goal"]["goal"]["token_budget"] is None
+    assert payload_unlimited["goal"]["goal"]["wall_time_budget_seconds"] is None
+
+    # Mode 2: Fixed rounds (-i 10 -n 3)
+    fixed_rounds = _run_hl_dry_run(tmp_path, ["-i", "10", "-n", "3"])
+    assert fixed_rounds.returncode == 0, fixed_rounds.stderr
+    payload_rounds = json.loads(fixed_rounds.stdout)
+    assert payload_rounds["iterations_requested_audit"] == 10
+    assert payload_rounds["iterations_stop_condition"] is True
+    assert payload_rounds["requested_duration_seconds"] is None
+    assert payload_rounds["duration_stop_condition"] is False
+    assert len(payload_rounds["pending_tasks"]) == 3
+
+    # Mode 3: Fixed wall-clock duration (-t 30m)
+    fixed_duration = _run_hl_dry_run(tmp_path, ["-t", "30m"])
+    assert fixed_duration.returncode == 0, fixed_duration.stderr
+    payload_dur = json.loads(fixed_duration.stdout)
+    assert payload_dur["iterations_requested_audit"] == 0
+    assert payload_dur["iterations_stop_condition"] is False
+    assert payload_dur["requested_duration_seconds"] == 1800.0
+    assert payload_dur["duration_stop_condition"] is True
+
+    # Combined (-i 5 -t 1h30m --no-codex-update --campaign-id custom-id)
+    combined = _run_hl_dry_run(
+        tmp_path,
+        ["-i", "5", "-t", "1h30m", "--no-codex-update", "--campaign-id", "custom-id"],
+    )
+    assert combined.returncode == 0, combined.stderr
+    payload_combined = json.loads(combined.stdout)
+    assert payload_combined["iterations_requested_audit"] == 5
+    assert payload_combined["requested_duration_seconds"] == 5400.0
+    assert payload_combined["codex_update"] is False
+
+    # Concurrency auto-drop when MemAvailable < concurrency-2 threshold
+    dropped = _run_hl_dry_run(
+        tmp_path,
+        ["-j", "2"],
+        extra_env={"HL_CONCURRENCY_2_MIN_MEM_GIB": "999999"},
+    )
+    assert dropped.returncode == 0, dropped.stderr
+    assert "auto-dropping concurrency" in dropped.stderr
+    payload_dropped = json.loads(dropped.stdout)
+    assert payload_dropped["round_task_concurrency"] == 1
+
+    # Disk preflight blocks launch when free disk < minimum threshold
+    disk_blocked = _run_hl_dry_run(
+        tmp_path,
+        [],
+        extra_env={"HL_MIN_FREE_DISK_GB": "999999"},
+    )
+    assert disk_blocked.returncode != 0
+    assert "root filesystem /" in disk_blocked.stderr
+
+
+def test_run_hl_sh_exports_bounded_rust_env_and_release_worker_bin(tmp_path):
+    # Isolated fake repo root containing a fake python probe and fake release worker binary
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "config" / "models.yaml").write_text("roles: {}\n")
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "scripts" / "run_campaign.py").write_text("# stub\n")
+    release_bin = fake_repo / "crates" / "hl-worker-core" / "target" / "release" / "hl-worker-core"
+    release_bin.parent.mkdir(parents=True)
+    release_bin.write_text("#!/bin/sh\nexit 0\n")
+    release_bin.chmod(0o755)
+
+    probe_py = fake_repo / "probe_py.sh"
+    probe_py.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'{"CARGO_BUILD_JOBS":"%s","RUST_TEST_THREADS":"%s","HL_WORKER_RUST_BIN":"%s"}\\n\' '
+        '"${CARGO_BUILD_JOBS:-}" "${RUST_TEST_THREADS:-}" "${HL_WORKER_RUST_BIN:-}"\n'
+    )
+    probe_py.chmod(0o755)
+
+    env = os.environ.copy()
+    env.pop("CARGO_BUILD_JOBS", None)
+    env.pop("RUST_TEST_THREADS", None)
+    env.pop("HL_WORKER_RUST_BIN", None)
+    env["HL_REPO_ROOT"] = str(fake_repo)
+    env["HL_PYTHON"] = str(probe_py)
+
+    proc = subprocess.run(
+        [str(REPO_ROOT / "run_hl.sh"), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    exported = json.loads(proc.stdout)
+    assert exported["CARGO_BUILD_JOBS"] == "4"
+    assert exported["RUST_TEST_THREADS"] == "4"
+    assert exported["HL_WORKER_RUST_BIN"] == str(release_bin)
+
+
+# ---------------------------------------------------------------------------
+# 4. cleanup_hl.sh isolated tests (dry-run, garbage removal, strict preservation)
+# ---------------------------------------------------------------------------
+
+
+def _populate_fake_repo(root: Path) -> tuple[list[Path], list[Path], list[Path]]:
+    """Create a fake repo layout returning (default_garbage, optional_garbage, strictly_preserved)."""
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+
+    # Tracked files (must be preserved even if named *.log)
+    tracked_readme = root / "README.md"
+    tracked_readme.write_text("# Tracked\n")
+    tracked_log = root / "tracked.log"
+    tracked_log.write_text("tracked file must stay\n")
+    gitkeeps = [
+        root / "jobs" / ".gitkeep",
+        root / "trials" / "runs" / ".gitkeep",
+        root / "trials" / "summaries" / ".gitkeep",
+        root / "trials" / "diffs" / ".gitkeep",
+    ]
+    for gk in gitkeeps:
+        gk.parent.mkdir(parents=True, exist_ok=True)
+        gk.write_text("")
+    subprocess.run(
+        ["git", "add", "README.md", "tracked.log", *[str(p.relative_to(root)) for p in gitkeeps]],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+    # Strictly preserved untracked/local assets
+    preserved = [
+        tracked_readme,
+        tracked_log,
+        *gitkeeps,
+        root / ".env",
+        root / ".env.local",
+        root / "config" / "local.yaml",
+        root / "config" / "local.yml",
+        root / ".codex" / "teacher-home" / "config.toml",
+        root / ".claude" / "settings.local.json",
+        root / ".venv" / "bin" / "python",
+        root / "harness_evolver.egg-info" / "PKG-INFO",
+        root / "terminal-bench-tasks" / "terminal-bench" / "fix-git" / "task.toml",
+        root / "terminal-bench" / "readme.txt",
+    ]
+    for path in preserved:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("preserve me\n")
+
+    # Runtime garbage removed by default
+    default_garbage = [
+        root / "jobs" / "2026-12-14__job1" / "result.json",
+        root / "trials" / "runs" / "task__1" / "result.json",
+        root / "trials" / "summaries" / "hl_campaign.json",
+        root / "trials" / "diffs" / "codex_packet_1" / "git.diff",
+        root / "trials" / "analysis" / "hl" / "summary_001" / "overview.md",
+        root / "trials" / "goals" / "hl.json",
+        root / "trials" / "memory" / "component_lessons" / "lesson.md",
+        root / "trials" / "regressions" / "scope" / "fix-git.json",
+        root / "trials" / "submissions" / "sub.json",
+        root / "trials" / "background_logs" / "hl.log",
+        root / "trials" / "report_lint_scratch" / "lint.json",
+        root / ".pytest_cache" / "v" / "cache" / "lastfailed",
+        root / ".mypy_cache" / "3.12" / "meta.json",
+        root / ".ruff_cache" / "cache.bin",
+        root / ".coverage",
+        root / "coverage.xml",
+        root / "htmlcov" / "index.html",
+        root / "untracked.log",
+        root / "scratch.tmp",
+        root / "old.bak",
+        root / "patch.orig",
+    ]
+    for path in default_garbage:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("garbage\n")
+
+    # Optional garbage preserved unless --clean-cache / --clean-rust-target
+    optional_garbage = [
+        root / "trials" / "cache" / "verifier" / "pkg.whl",
+        root / "crates" / "hl-worker-core" / "target" / "release" / "hl-worker-core",
+    ]
+    for path in optional_garbage:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("cached artifact\n")
+
+    return default_garbage, optional_garbage, preserved
+
+
+def test_cleanup_hl_sh_dry_run_and_selective_cleanup(tmp_path):
+    script = REPO_ROOT / "cleanup_hl.sh"
+    assert script.is_file()
+    assert os.access(script, os.X_OK)
+
+    default_garbage, optional_garbage, preserved = _populate_fake_repo(tmp_path)
+    env = os.environ.copy()
+    env["HL_REPO_ROOT"] = str(tmp_path)
+    env["HL_PYTHON"] = sys.executable
+
+    # 1. --dry-run must NOT delete anything
+    dry = subprocess.run(
+        [str(script), "--dry-run", "--skip-docker"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[dry-run]" in dry.stdout
+    for path in [*default_garbage, *optional_garbage, *preserved]:
+        assert path.exists(), f"--dry-run must not delete {path}"
+
+    # 2. Real cleanup (default flags + --skip-docker): deletes runtime garbage, preserves all protected & optional
+    real = subprocess.run(
+        [str(script), "--skip-docker"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[cleanup_hl] done." in real.stdout
+    for path in default_garbage:
+        assert not path.exists(), f"expected garbage to be removed: {path}"
+    for path in optional_garbage:
+        assert path.exists(), f"expected optional cache/target to remain by default: {path}"
+    for path in preserved:
+        assert path.exists(), f"strictly preserved path was deleted: {path}"
+    for standard_dir in ("runs", "summaries", "diffs"):
+        assert (tmp_path / "trials" / standard_dir).is_dir()
+
+    # 3. With --clean-cache and --clean-rust-target: clears optional targets while keeping protected assets
+    deep = subprocess.run(
+        [str(script), "--clean-cache", "--clean-rust-target", "--skip-docker"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert deep.returncode == 0
+    for path in optional_garbage:
+        assert not path.exists(), f"expected optional target to be removed: {path}"
+    for path in preserved:
+        assert path.exists(), f"strictly preserved path was deleted on deep clean: {path}"
+
+
+def test_cleanup_hl_sh_docker_dry_run_never_touches_volumes(tmp_path):
+    script = REPO_ROOT / "cleanup_hl.sh"
+    env = os.environ.copy()
+    env["HL_REPO_ROOT"] = str(tmp_path)
+    env["HL_PYTHON"] = sys.executable
+
+    for extra_flag, expected_mode in [([], "containers"), (["--docker-conservative"], "conservative")]:
+        proc = subprocess.run(
+            [str(script), "--dry-run", *extra_flag],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"--mode {expected_mode}" in proc.stdout
+        assert "--volumes" not in proc.stdout
+        assert "volume rm" not in proc.stdout
+        assert "volume prune" not in proc.stdout
