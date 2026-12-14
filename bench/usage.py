@@ -440,22 +440,25 @@ def _recover_usage_from_atif(
     final_metrics = atif_doc.get("final_metrics")
     if isinstance(final_metrics, dict):
         extra = final_metrics.get("extra") if isinstance(final_metrics.get("extra"), dict) else {}
-        schema = str(extra.get("token_usage_schema") or "")
-        status = str(extra.get("token_usage_status") or "")
+        schema = str(extra.get("token_usage_schema") or "").strip()
+        status = str(extra.get("token_usage_status") or "").strip()
+        raw_unknown = extra.get("unknown_fields")
         unknown_fields = {
-            str(f)
-            for f in (extra.get("unknown_fields") or [])
-            if str(f)
+            str(f).strip()
+            for f in (raw_unknown if isinstance(raw_unknown, list) else [])
+            if str(f).strip()
         }
+        raw_diagnostics = extra.get("diagnostics")
         diagnostics = sorted({
-            str(d)
-            for d in (extra.get("diagnostics") or [])
-            if str(d)
+            str(d).strip()
+            for d in (raw_diagnostics if isinstance(raw_diagnostics, list) else [])
+            if str(d).strip()
         })
         prompt_val = _valid_usage_int(final_metrics.get("total_prompt_tokens"))
         cached_val = _valid_usage_int(final_metrics.get("total_cached_tokens"))
         completion_val = _valid_usage_int(final_metrics.get("total_completion_tokens"))
         uncached_val = _valid_usage_int(extra.get("uncached_input_tokens"))
+        calls_val = _valid_usage_int(extra.get("calls"))
 
         if schema == USAGE_SCHEMA:
             recovered: dict[str, int] = {}
@@ -491,12 +494,63 @@ def _recover_usage_from_atif(
                 "diagnostics": diagnostics,
                 "recovered_from": "trajectory.json",
             }
-            calls_val = _valid_usage_int(extra.get("calls"))
             if calls_val is not None:
                 obs["calls"] = calls_val
             return recovered, obs
 
-        # Generic ATIF final_metrics without explicit worker_usage_v1 provenance:
+        if schema or status:
+            # Explicit non-v1 Worker provenance (e.g. schema="legacy" emitted for
+            # legacy_bridge_inclusive_input runs): fail closed inside final_metrics
+            # so empty/invalid totals never fall through to per-step metrics,
+            # respect unknown_fields, and preserve status, diagnostics, and calls.
+            recovered_legacy: dict[str, int] = {}
+            if "output" not in unknown_fields and completion_val is not None:
+                recovered_legacy["output"] = completion_val
+            cache_exceeds_prompt = (
+                "input" not in unknown_fields
+                and "cache" not in unknown_fields
+                and prompt_val is not None
+                and cached_val is not None
+                and cached_val > prompt_val
+            )
+            if (
+                "cache" not in unknown_fields
+                and cached_val is not None
+                and not cache_exceeds_prompt
+            ):
+                recovered_legacy["cache"] = cached_val
+            if (
+                "input" not in unknown_fields
+                and prompt_val is not None
+                and not cache_exceeds_prompt
+            ):
+                if "cache" not in unknown_fields and cached_val is not None:
+                    recovered_legacy["input"] = prompt_val - cached_val
+                else:
+                    recovered_legacy["input"] = prompt_val
+            final_unknown = sorted(
+                unknown_fields | ({"input", "cache", "output"} - recovered_legacy.keys())
+            )
+            if status == "invalid":
+                obs_status = "invalid"
+            elif status == "complete" and not final_unknown:
+                obs_status = "complete"
+            elif status in {"incomplete", "complete"}:
+                obs_status = "incomplete"
+            else:
+                obs_status = "unknown"
+            legacy_obs: dict[str, Any] = {
+                "schema": "legacy",
+                "status": obs_status,
+                "unknown_fields": final_unknown,
+                "diagnostics": diagnostics,
+                "recovered_from": "trajectory.json",
+            }
+            if calls_val is not None:
+                legacy_obs["calls"] = calls_val
+            return recovered_legacy, legacy_obs
+
+        # Generic ATIF final_metrics without explicit Worker provenance:
         # keep schema="legacy" so we never upgrade into the strict v1 allowlist,
         # while still preserving known totals without fabricating unknowns.
         generic: dict[str, int] = {}

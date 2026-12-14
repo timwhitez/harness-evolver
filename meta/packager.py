@@ -388,14 +388,25 @@ class WorkPacketBuilder:
         mission["evidence_summary"]["covered_mechanism_evidence"] = coverage_evidence
         return self.prepare_mission_debug(mission)
 
+    @staticmethod
+    def _candidate_has_explicit_empty_scope(candidate: dict[str, Any]) -> bool:
+        if "allowed_edit_paths" not in candidate:
+            return False
+        raw_allowed = candidate.get("allowed_edit_paths")
+        if raw_allowed is None:
+            return False
+        if not isinstance(raw_allowed, (list, tuple, set)):
+            return True
+        return not any(str(path).strip() for path in raw_allowed)
+
     def prepare_mission_debug(self, mission_debug: dict[str, Any]) -> dict[str, Any]:
         """Select one uncovered candidate or preserve a structured skip decision."""
 
         mission = json.loads(json.dumps(mission_debug))
-        candidates = self._mission_candidate_dicts(mission)
+        raw_candidates = self._mission_candidate_dicts(mission)
         audit = mission.get("candidate_audit")
         if not isinstance(audit, list) or not audit:
-            mission["candidate_audit"] = list(candidates)
+            mission["candidate_audit"] = list(raw_candidates)
         evidence = mission.setdefault("evidence_summary", {})
         coverage_evidence = covered_mechanism_evidence(
             self.repo_root,
@@ -406,15 +417,27 @@ class WorkPacketBuilder:
             str(entry.get("signature") or "") for entry in coverage_evidence
         ]
         planner = MissionPlanner()
-        validated_candidates = [
-            MissionFeatureCandidate.model_validate(candidate)
-            for candidate in candidates
+        validated_pairs = [
+            (raw_candidate, MissionFeatureCandidate.model_validate(raw_candidate))
+            for raw_candidate in raw_candidates
         ]
-        kept, filtered_ids = planner.filter_covered_candidates(
-            validated_candidates,
-            signatures,
-        )
-        candidates = [candidate.model_dump(mode="json") for candidate in kept]
+        candidates: list[dict[str, Any]] = []
+        filtered_ids: list[str] = []
+        for raw_candidate, validated in validated_pairs:
+            kept_one, removed_one = planner.filter_covered_candidates(
+                [validated],
+                signatures,
+            )
+            if removed_one:
+                filtered_ids.extend(removed_one)
+                continue
+            dumped = kept_one[0].model_dump(mode="json")
+            if (
+                "allowed_edit_paths" not in raw_candidate
+                or raw_candidate.get("allowed_edit_paths") is None
+            ):
+                dumped.pop("allowed_edit_paths", None)
+            candidates.append(dumped)
         if filtered_ids:
             evidence["filtered_covered_candidate_ids"] = filtered_ids
         if not candidates and filtered_ids:
@@ -437,7 +460,43 @@ class WorkPacketBuilder:
             mission["feature_candidates"] = []
             evidence["selected_candidate_id"] = ""
             return mission
-        selected = candidates[0]
+
+        scoped_candidates: list[dict[str, Any]] = []
+        empty_scope_ids: list[str] = []
+        for candidate in candidates:
+            if self._candidate_has_explicit_empty_scope(candidate):
+                candidate_id = str(candidate.get("id") or "").strip()
+                if candidate_id:
+                    empty_scope_ids.append(candidate_id)
+            else:
+                scoped_candidates.append(candidate)
+        if empty_scope_ids:
+            evidence["filtered_empty_scope_candidate_ids"] = empty_scope_ids
+        if not scoped_candidates:
+            evidence["skip_codex_update"] = {
+                "reason": (
+                    "all uncovered mission candidates have empty allowed_edit_paths "
+                    "after intersecting with packet allowed_edit_paths"
+                ),
+                "empty_scope_candidate_ids": empty_scope_ids,
+                "covered_candidate_ids": evidence.get(
+                    "filtered_covered_candidate_ids", []
+                ),
+            }
+            mission["feature_candidates"] = []
+            evidence["selected_candidate_id"] = ""
+            return mission
+
+        non_empty_scoped = [
+            candidate
+            for candidate in scoped_candidates
+            if "allowed_edit_paths" in candidate
+            and any(
+                str(path).strip()
+                for path in (candidate.get("allowed_edit_paths") or [])
+            )
+        ]
+        selected = (non_empty_scoped or scoped_candidates)[0]
         selected_id = str(selected.get("id") or "").strip()
         if not selected_id:
             evidence["skip_codex_update"] = {

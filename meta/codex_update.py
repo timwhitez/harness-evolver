@@ -2836,18 +2836,27 @@ class CodexUpdateEngine(UpdateEngine):
         selected_candidate = self._selected_mission_candidate(context.mission_debug)
         if not selected_candidate:
             return
-        allowed_roots = [
-            str(path).strip().rstrip("/")
-            for path in selected_candidate.get("allowed_edit_paths") or []
-            if str(path).strip()
-        ]
-        if not allowed_roots:
+        if "allowed_edit_paths" not in selected_candidate:
             return
+        raw_allowed = selected_candidate.get("allowed_edit_paths")
+        if raw_allowed is None:
+            return
+        if isinstance(raw_allowed, (list, tuple, set)):
+            allowed_roots = [
+                str(path).strip().rstrip("/")
+                for path in raw_allowed
+                if str(path).strip()
+            ]
+        else:
+            allowed_roots = []
         out_of_scope = [
             path
             for path in context.changed_files
             if self._is_structural_change(path)
-            and not _path_is_under_allowed_roots(path, allowed_roots)
+            and (
+                not allowed_roots
+                or not _path_is_under_allowed_roots(path, allowed_roots)
+            )
         ]
         if out_of_scope:
             findings.add(

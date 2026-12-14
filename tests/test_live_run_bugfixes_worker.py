@@ -1595,3 +1595,320 @@ def test_rust_bridge_legacy_cache_exceeds_input_and_invalid_details_gating(
     assert ev["completion_tokens"] == 20
     assert ev["usage"] == {"output": 20}
     assert final_result["token_usage"] == {"output": 20}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Live-Fix Review Round 2 regressions (#75-1, #75-3)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_recover_usage_from_atif_legacy_provenance_fails_closed_and_preserves_metadata(
+    tmp_path: Path,
+) -> None:
+    """Finding #75-1: legacy-schema ATIF final_metrics must never fall through to steps."""
+    adapter = HLWorkerHarborAgent(logs_dir=tmp_path / "atif_r2_legacy", model_name="MiniMax-M4")
+
+    # Exact #75-1 repro: 2-turn legacy_bridge_inclusive_input run where Turn 1 is valid
+    # (60/40/20) and Turn 2 is invalid (cache_exceeds_input + invalid_or_conflicting_output)
+    # with explicit token_usage={}.
+    turn1_obs = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": "legacy_bridge_inclusive_input",
+        "status": "complete",
+        "unknown_fields": [],
+        "diagnostics": [],
+        "usage": {"input": 60, "cache": 40, "output": 20},
+        "cumulative_usage": {"input": 60, "cache": 40, "output": 20},
+        "prompt_tokens": 100,
+        "cached_tokens": 40,
+        "completion_tokens": 20,
+        "total_tokens": 120,
+        "cumulative_prompt_tokens": 100,
+        "cumulative_cached_tokens": 40,
+        "cumulative_completion_tokens": 20,
+        "cumulative_total_tokens": 120,
+    }
+    turn1_tool = {
+        "type": "tool_call",
+        "turn": 1,
+        "tool": "bash",
+        "args": {"command": "echo turn1"},
+        "output": "turn1",
+        "success": True,
+    }
+    turn2_invalid_obs = {
+        "type": "token_usage_observation",
+        "turn": 2,
+        "schema": "legacy_bridge_inclusive_input",
+        "status": "invalid",
+        "unknown_fields": ["input", "cache", "output"],
+        "diagnostics": ["cache_exceeds_input", "invalid_or_conflicting_output"],
+        "usage": {},
+        "cumulative_usage": {},
+    }
+    turn2_tool = {
+        "type": "tool_call",
+        "turn": 2,
+        "tool": "done",
+        "args": {"summary": "done"},
+        "output": "done",
+        "success": True,
+    }
+    atif = adapter._build_atif_trajectory(
+        [],
+        [turn1_obs, turn1_tool, turn2_invalid_obs, turn2_tool],
+        token_usage={},
+    )
+    validated = Trajectory.model_validate(atif, strict=True)
+    assert validated.final_metrics is not None
+    assert validated.final_metrics.total_prompt_tokens is None
+    assert validated.final_metrics.total_cached_tokens is None
+    assert validated.final_metrics.total_completion_tokens is None
+    assert validated.final_metrics.extra is not None
+    assert validated.final_metrics.extra["token_usage_schema"] == "legacy"
+    assert validated.final_metrics.extra["token_usage_status"] == "invalid"
+    assert validated.final_metrics.extra["unknown_fields"] == ["cache", "input", "output"]
+    # Confirm Turn 1 step metrics exist on steps (the trap that previously caused fail-open).
+    assert any(
+        step.source == "agent" and step.metrics is not None and step.metrics.prompt_tokens == 100
+        for step in validated.steps
+    )
+
+    recovered, obs = recover_usage_from_trajectory([], atif_doc=atif)
+    assert recovered == {}
+    assert obs == {
+        "schema": "legacy",
+        "status": "invalid",
+        "unknown_fields": ["cache", "input", "output"],
+        "diagnostics": ["cache_exceeds_input", "invalid_or_conflicting_output"],
+        "recovered_from": "trajectory.json",
+        "calls": 2,
+    }
+
+    # Non-empty legacy final_metrics must respect unknown_fields and preserve status/diagnostics/calls.
+    legacy_incomplete_atif = {
+        "schema_version": "ATIF-v1.4",
+        "session_id": "s-legacy-incomplete",
+        "agent": {"name": "hl-worker", "version": "0.1.0"},
+        "steps": [
+            {
+                "step_id": 1,
+                "source": "agent",
+                "message": "tool_call:bash",
+                "metrics": {
+                    "prompt_tokens": 300,
+                    "cached_tokens": 100,
+                    "completion_tokens": 50,
+                },
+            }
+        ],
+        "final_metrics": {
+            "total_steps": 1,
+            "total_prompt_tokens": 300,
+            "total_completion_tokens": 50,
+            "extra": {
+                "token_usage_schema": "legacy",
+                "token_usage_status": "incomplete",
+                "unknown_fields": ["cache", "input"],
+                "diagnostics": ["missing_cache"],
+                "calls": 2,
+            },
+        },
+    }
+    Trajectory.model_validate(legacy_incomplete_atif, strict=True)
+    inc_usage, inc_obs = recover_usage_from_trajectory([], atif_doc=legacy_incomplete_atif)
+    assert inc_usage == {"output": 50}
+    assert inc_obs == {
+        "schema": "legacy",
+        "status": "incomplete",
+        "unknown_fields": ["cache", "input"],
+        "diagnostics": ["missing_cache"],
+        "recovered_from": "trajectory.json",
+        "calls": 2,
+    }
+
+    # Legacy partial invalid (output valid, input/cache invalid) preserves invalid status & diagnostics.
+    legacy_partial_invalid_atif = {
+        "schema_version": "ATIF-v1.4",
+        "session_id": "s-legacy-partial-invalid",
+        "agent": {"name": "hl-worker", "version": "0.1.0"},
+        "steps": [],
+        "final_metrics": {
+            "total_steps": 1,
+            "total_completion_tokens": 50,
+            "extra": {
+                "token_usage_schema": "legacy",
+                "token_usage_status": "invalid",
+                "unknown_fields": ["cache", "input"],
+                "diagnostics": ["cache_exceeds_input"],
+                "calls": 2,
+            },
+        },
+    }
+    part_usage, part_obs = recover_usage_from_trajectory([], atif_doc=legacy_partial_invalid_atif)
+    assert part_usage == {"output": 50}
+    assert part_obs == {
+        "schema": "legacy",
+        "status": "invalid",
+        "unknown_fields": ["cache", "input"],
+        "diagnostics": ["cache_exceeds_input"],
+        "recovered_from": "trajectory.json",
+        "calls": 2,
+    }
+
+    # Legacy complete preserves status="complete" while keeping schema="legacy" (no v1 upgrade).
+    legacy_complete_atif = {
+        "schema_version": "ATIF-v1.4",
+        "session_id": "s-legacy-complete",
+        "agent": {"name": "hl-worker", "version": "0.1.0"},
+        "steps": [],
+        "final_metrics": {
+            "total_steps": 1,
+            "total_prompt_tokens": 2000,
+            "total_cached_tokens": 1500,
+            "total_completion_tokens": 100,
+            "extra": {
+                "token_usage_schema": "legacy",
+                "token_usage_status": "complete",
+                "unknown_fields": [],
+                "diagnostics": [],
+                "calls": 1,
+            },
+        },
+    }
+    comp_usage, comp_obs = recover_usage_from_trajectory([], atif_doc=legacy_complete_atif)
+    assert comp_usage == {"output": 100, "cache": 1500, "input": 500}
+    assert comp_obs == {
+        "schema": "legacy",
+        "status": "complete",
+        "unknown_fields": [],
+        "diagnostics": [],
+        "recovered_from": "trajectory.json",
+        "calls": 1,
+    }
+
+    # Explicit token_usage_status alone (without token_usage_schema) also fails closed without steps fallback.
+    status_only_atif = {
+        "schema_version": "ATIF-v1.4",
+        "session_id": "s-status-only",
+        "agent": {"name": "hl-worker", "version": "0.1.0"},
+        "steps": [
+            {
+                "step_id": 1,
+                "source": "agent",
+                "message": "tool_call:bash",
+                "metrics": {"prompt_tokens": 100, "cached_tokens": 40, "completion_tokens": 20},
+            }
+        ],
+        "final_metrics": {
+            "total_steps": 1,
+            "extra": {
+                "token_usage_status": "unknown",
+                "unknown_fields": ["cache", "input", "output"],
+                "diagnostics": ["provider_unknown"],
+            },
+        },
+    }
+    st_usage, st_obs = recover_usage_from_trajectory([], atif_doc=status_only_atif)
+    assert st_usage == {}
+    assert st_obs == {
+        "schema": "legacy",
+        "status": "unknown",
+        "unknown_fields": ["cache", "input", "output"],
+        "diagnostics": ["provider_unknown"],
+        "recovered_from": "trajectory.json",
+    }
+
+    # Generic third-party ATIF with NO Worker provenance still falls back to per-step metrics.
+    generic_atif = {
+        "schema_version": "ATIF-v1.4",
+        "session_id": "s-generic",
+        "agent": {"name": "external-agent", "version": "1.0.0"},
+        "steps": [
+            {
+                "step_id": 1,
+                "source": "agent",
+                "message": "step1",
+                "metrics": {"prompt_tokens": 100, "cached_tokens": 40, "completion_tokens": 20},
+            }
+        ],
+        "final_metrics": {"total_steps": 1},
+    }
+    gen_usage, gen_obs = recover_usage_from_trajectory([], atif_doc=generic_atif)
+    assert gen_usage == {"output": 20, "cache": 40, "input": 60}
+    assert gen_obs == {
+        "schema": "legacy",
+        "status": "unknown",
+        "unknown_fields": [],
+        "diagnostics": [],
+        "recovered_from": "trajectory.json",
+    }
+
+
+def test_live_and_final_atif_flushes_match_on_all_fields_unknown_invalid(
+    tmp_path: Path,
+) -> None:
+    """Finding #75-3: live ATIF flush (token_usage=None) matches final flush (token_usage={})."""
+    agent_dir = tmp_path / "atif_r2_live_vs_final"
+    adapter = HLWorkerHarborAgent(logs_dir=agent_dir, model_name="MiniMax-M4")
+
+    # Exact #75-3 repro: Rust legacy_input_cache_unknown_or_invalid with prompt_tokens=100
+    # and missing cache/output (all 3 fields unknown on an invalid observation).
+    legacy_missing_ev = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": "legacy_bridge_inclusive_input",
+        "status": "invalid",
+        "unknown_fields": ["input", "cache", "output"],
+        "diagnostics": ["legacy_input_cache_unknown_or_invalid"],
+        "usage": {},
+        "cumulative_usage": {},
+        "prompt_tokens": 100,
+        "cumulative_prompt_tokens": 100,
+    }
+
+    live_atif = adapter._build_atif_trajectory([], [legacy_missing_ev], token_usage=None)
+    final_atif = adapter._build_atif_trajectory([], [legacy_missing_ev], token_usage={})
+    validated_live = Trajectory.model_validate(live_atif, strict=True)
+    validated_final = Trajectory.model_validate(final_atif, strict=True)
+
+    assert live_atif["final_metrics"] == final_atif["final_metrics"]
+    assert validated_live.final_metrics is not None
+    assert validated_live.final_metrics.total_prompt_tokens is None
+    assert validated_live.final_metrics.total_cached_tokens is None
+    assert validated_live.final_metrics.total_completion_tokens is None
+    assert validated_live.final_metrics.extra is not None
+    assert validated_live.final_metrics.extra["token_usage_status"] == "invalid"
+    assert validated_live.final_metrics.extra["unknown_fields"] == ["cache", "input", "output"]
+    assert "total_tokens" not in validated_live.final_metrics.extra
+    assert validated_final.final_metrics is not None
+    assert validated_final.final_metrics.total_prompt_tokens is None
+
+    # Exercise the real _live_trajectory_sink flush path on disk as well.
+    live_path = adapter._reset_live_trajectory("run-r2-live")
+    sink = adapter._live_trajectory_sink(live_path, "run-r2-live")
+    sink(legacy_missing_ev)
+    on_disk_atif = json.loads((agent_dir / "trajectory.json").read_text(encoding="utf-8"))
+    Trajectory.model_validate(on_disk_atif, strict=True)
+    assert on_disk_atif["final_metrics"] == final_atif["final_metrics"]
+    assert "total_prompt_tokens" not in on_disk_atif["final_metrics"]
+
+    # Also verify v1 schema with generic invalid diagnostic (not in input_invalid_markers).
+    generic_invalid_v1_ev = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": USAGE_SCHEMA,
+        "status": "invalid",
+        "unknown_fields": ["input", "cache", "output"],
+        "diagnostics": ["provider_usage_invalid"],
+        "usage": {},
+        "cumulative_usage": {},
+        "prompt_tokens": 100,
+        "cumulative_prompt_tokens": 100,
+    }
+    v1_live = adapter._build_atif_trajectory([], [generic_invalid_v1_ev], token_usage=None)
+    v1_final = adapter._build_atif_trajectory([], [generic_invalid_v1_ev], token_usage={})
+    Trajectory.model_validate(v1_live, strict=True)
+    assert v1_live["final_metrics"] == v1_final["final_metrics"]
+    assert "total_prompt_tokens" not in v1_live["final_metrics"]

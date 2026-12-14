@@ -2520,7 +2520,7 @@ class HLWorkerHarborAgent(BaseAgent):
         )
         all_fields_unknown_invalid = (
             obs_status == "invalid"
-            and explicit_usage == {}
+            and not effective_usage
             and (not obs_unknown or {"input", "cache", "output"} <= obs_unknown)
         )
         prompt_tainted = all_fields_unknown_invalid or (

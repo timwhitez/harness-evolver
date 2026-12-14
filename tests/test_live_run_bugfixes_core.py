@@ -1327,7 +1327,204 @@ def test_work_packet_builder_wires_allowed_edit_paths_into_mission_debug(tmp_pat
         allowed_edit_paths=["docs"],
     )
     assert disjoint_packet.allowed_edit_paths == ["docs"]
-    for candidate in disjoint_packet.mission_debug["feature_candidates"]:
-        assert candidate["allowed_edit_paths"] == []
+    assert disjoint_packet.mission_debug["feature_candidates"] == []
+    assert disjoint_packet.mission_debug["evidence_summary"]["selected_candidate_id"] == ""
+    assert disjoint_packet.mission_debug["evidence_summary"].get("skip_codex_update")
+    assert disjoint_packet.mission_debug["candidate_audit"]
     for candidate in disjoint_packet.mission_debug["candidate_audit"]:
         assert candidate["allowed_edit_paths"] == []
+
+
+# ---------------------------------------------------------------------------
+# Review Round 2 Finding #75-2 — Disjoint allowed_edit_paths fail-closed
+# in _validate_mission_scope and prepare_mission_debug
+# ---------------------------------------------------------------------------
+
+
+def test_disjoint_allowed_edit_paths_emits_skip_and_fails_closed_in_mission_scope(tmp_path):
+    """Exact #75-2 repro: disjoint allowed_edit_paths=['scripts'] must skip & fail closed."""
+    verifier_mismatch_trial = TrialResult(
+        trial_id="verifier-mismatch__r2",
+        task_id="task-verifier-mismatch",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.FAILED,
+        score=0.0,
+        verified=True,
+        verifier_output="AssertionError: output mismatch",
+    )
+
+    builder = WorkPacketBuilder(repo_root=tmp_path, memory_path=tmp_path / "trials")
+    packet = builder.build(
+        failures=[verifier_mismatch_trial],
+        current_harness={"version": "x"},
+        allowed_edit_paths=["scripts"],
+    )
+    evidence = packet.mission_debug["evidence_summary"]
+    assert packet.mission_debug["feature_candidates"] == []
+    assert evidence["selected_candidate_id"] == ""
+    assert "mission-attributed-verifier-mismatch" in evidence["filtered_empty_scope_candidate_ids"]
+    skip = evidence.get("skip_codex_update")
+    assert isinstance(skip, dict) and skip
+    assert "empty allowed_edit_paths" in skip["reason"]
+    assert "mission-attributed-verifier-mismatch" in skip["empty_scope_candidate_ids"]
+    assert any(
+        cand["id"] == "mission-attributed-verifier-mismatch" and cand["allowed_edit_paths"] == []
+        for cand in packet.mission_debug["candidate_audit"]
+    )
+
+    # CodexUpdateEngine.run_update must skip before invoking codex exec.
+    engine = CodexUpdateEngine(
+        repo_root=tmp_path,
+        codex_bin=str(tmp_path / "must-not-execute"),
+        events_dir=tmp_path / "diffs",
+    )
+    run_res = engine.run_update(
+        failures=[verifier_mismatch_trial],
+        current_harness={"version": "x"},
+        allowed_edit_paths=["scripts"],
+    )
+    assert run_res.review.accepted is False
+    assert run_res.final_report["status"] == "noop"
+    assert "empty allowed_edit_paths" in run_res.review.reasons[0]
+    assert Path(run_res.events_path).read_text() == ""
+
+    # Even if a selected candidate with explicit allowed_edit_paths=[] reaches
+    # _validate_mission_scope directly, it MUST fail closed on ANY structural file.
+    rule = report_contract.rule_for_id("report.mission_scope")
+    assert rule is not None
+    explicit_empty_mission = {
+        "evidence_summary": {"selected_candidate_id": "mission-attributed-verifier-mismatch"},
+        "feature_candidates": [
+            {
+                "id": "mission-attributed-verifier-mismatch",
+                "failure_category": "verifier_mismatch",
+                "allowed_edit_paths": [],
+            }
+        ],
+    }
+    empty_findings = report_contract.ViolationCollector()
+    empty_ctx = report_contract.ReportValidationContext(
+        changed_files=["scripts/run_campaign.py"],
+        mission_debug=explicit_empty_mission,
+    )
+    engine._validate_mission_scope(rule, {"summary": "fix"}, empty_ctx, empty_findings)
+    assert len(empty_findings.violations) == 1
+    assert empty_findings.violations[0].rule_id == "report.mission_scope"
+    assert empty_findings.violations[0].severity == report_contract.FATAL
+    assert "scripts/run_campaign.py" in empty_findings.violations[0].reason
+
+    # Non-structural test-only change with explicit allowed_edit_paths=[] does not trip structural scope.
+    test_only_findings = report_contract.ViolationCollector()
+    test_only_ctx = report_contract.ReportValidationContext(
+        changed_files=["tests/test_live_run_bugfixes_core.py"],
+        mission_debug=explicit_empty_mission,
+    )
+    engine._validate_mission_scope(rule, {"summary": "test"}, test_only_ctx, test_only_findings)
+    assert test_only_findings.violations == []
+
+    # Absent or None allowed_edit_paths remains unrestricted/unspecified for backward compatibility.
+    for unrestricted_candidate in (
+        {"id": "mission-attributed-verifier-mismatch", "failure_category": "verifier_mismatch"},
+        {
+            "id": "mission-attributed-verifier-mismatch",
+            "failure_category": "verifier_mismatch",
+            "allowed_edit_paths": None,
+        },
+    ):
+        unrestricted_findings = report_contract.ViolationCollector()
+        unrestricted_ctx = report_contract.ReportValidationContext(
+            changed_files=["scripts/run_campaign.py"],
+            mission_debug={
+                "evidence_summary": {"selected_candidate_id": "mission-attributed-verifier-mismatch"},
+                "feature_candidates": [unrestricted_candidate],
+            },
+        )
+        engine._validate_mission_scope(
+            rule, {"summary": "fix"}, unrestricted_ctx, unrestricted_findings
+        )
+        assert unrestricted_findings.violations == []
+
+
+def test_prepare_mission_debug_prefers_non_empty_scope_candidate_over_empty_scope(tmp_path):
+    """When candidates intersect to mixed [] and non-empty scopes, select non-empty without skipping."""
+    builder = WorkPacketBuilder(repo_root=tmp_path, memory_path=tmp_path / "trials")
+    mission = {
+        "evidence_summary": {},
+        "feature_candidates": [
+            {
+                "id": "mission-attributed-disjoint-higher-rank",
+                "title": "Disjoint higher-ranked candidate",
+                "rationale": "disjoint from packet scope",
+                "target_tasks": ["task-infra"],
+                "affected_components": ["bench/harbor"],
+                "allowed_edit_paths": [],
+                "validation_contracts": ["contract-unit-suite"],
+                "success_signal": "none",
+                "priority": "P0",
+            },
+            {
+                "id": "mission-attributed-overlapping-lower-rank",
+                "title": "Overlapping candidate",
+                "rationale": "overlaps crates/hl-worker-core",
+                "target_tasks": ["task-worker"],
+                "affected_components": ["crates/hl-worker-core/src/main.rs"],
+                "allowed_edit_paths": ["crates/hl-worker-core"],
+                "validation_contracts": ["contract-unit-suite"],
+                "success_signal": "worker fix validated",
+                "priority": "P1",
+            },
+        ],
+    }
+
+    prepared = builder.prepare_mission_debug(mission)
+    evidence = prepared["evidence_summary"]
+    assert "skip_codex_update" not in evidence
+    assert evidence["selected_candidate_id"] == "mission-attributed-overlapping-lower-rank"
+    assert evidence["filtered_empty_scope_candidate_ids"] == [
+        "mission-attributed-disjoint-higher-rank"
+    ]
+    assert len(prepared["feature_candidates"]) == 1
+    assert prepared["feature_candidates"][0]["id"] == "mission-attributed-overlapping-lower-rank"
+    assert prepared["feature_candidates"][0]["allowed_edit_paths"] == ["crates/hl-worker-core"]
+    assert len(prepared["candidate_audit"]) == 2
+
+    # End-to-end WorkPacketBuilder.build with mixed infra (bench+tests) + worker-core failures
+    # constrained to allowed_edit_paths=["crates/hl-worker-core/"]: skips disjoint infra candidate
+    # and selects the overlapping worker-core candidate.
+    infra_trial = TrialResult(
+        trial_id="mixed-infra__1",
+        task_id="infra-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.TIMEOUT,
+        score=0.0,
+        verified=False,
+        metadata={
+            "timeout_phase": "environment_start",
+            "infra_error_detected": True,
+            "score_exclusion_reason": "infrastructure_error",
+        },
+    )
+    worker_trial = TrialResult(
+        trial_id="mixed-worker__1",
+        task_id="worker-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.FAILED,
+        score=0.0,
+        verified=True,
+        verifier_output="AssertionError: mismatch",
+    )
+    mixed_packet = builder.build(
+        failures=[infra_trial, worker_trial],
+        current_harness={"version": "x"},
+        allowed_edit_paths=["crates/hl-worker-core/"],
+    )
+    mixed_ev = mixed_packet.mission_debug["evidence_summary"]
+    assert "skip_codex_update" not in mixed_ev
+    assert len(mixed_packet.mission_debug["feature_candidates"]) == 1
+    selected = mixed_packet.mission_debug["feature_candidates"][0]
+    assert selected["allowed_edit_paths"] == ["crates/hl-worker-core"]
+    assert mixed_ev["selected_candidate_id"] == selected["id"]
+    assert mixed_ev.get("filtered_empty_scope_candidate_ids")
