@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -1801,20 +1802,49 @@ class HLWorkerHarborAgent(BaseAgent):
                 if result_observation.get("schema") == "worker_metrics_v1" \
                         or "tool_calls" in result.model_fields_set:
                     context.metadata["tool_calls"] = len(result.tool_calls)
+                result_usage_obs = result.metadata.get("token_usage_observation")
+                fields_set = getattr(result, "model_fields_set", None)
+                has_authoritative_usage = (
+                    isinstance(result_usage_obs, dict)
+                    or (
+                        fields_set is None
+                        and isinstance(getattr(result, "token_usage", None), dict)
+                    )
+                    or (
+                        isinstance(fields_set, (set, frozenset))
+                        and "token_usage" in fields_set
+                    )
+                )
                 for key, attribute in (("input", "n_input_tokens"), ("cache", "n_cache_tokens"),
                                        ("output", "n_output_tokens")):
-                    if key in result.token_usage:
+                    if has_authoritative_usage:
+                        setattr(context, attribute, result.token_usage.get(key))
+                    elif key in result.token_usage:
                         setattr(context, attribute, result.token_usage[key])
-                result_usage_obs = result.metadata.get("token_usage_observation")
                 if isinstance(result_usage_obs, dict):
                     context.metadata["token_usage_observation"] = dict(result_usage_obs)
                 context.metadata.update(worker_status="cancelled", worker_verified=False)
                 self._append_metrics_snapshot(context, run_id, result.task_id)
                 atif_events = list(self._live_events) or list(result.trajectory)
+                if has_authoritative_usage:
+                    atif_token_usage: dict[str, int] | None = dict(result.token_usage)
+                else:
+                    context_usage = {
+                        key: val
+                        for key, attr in (
+                            ("input", "n_input_tokens"),
+                            ("cache", "n_cache_tokens"),
+                            ("output", "n_output_tokens"),
+                        )
+                        if isinstance((val := getattr(context, attr, None)), int)
+                        and not isinstance(val, bool)
+                        and val >= 0
+                    }
+                    atif_token_usage = context_usage if context_usage else None
                 self._write_atif_atomic_unlocked(
                     result.tool_calls,
                     atif_events,
-                    token_usage=dict(result.token_usage),
+                    token_usage=atif_token_usage,
                     token_usage_observation=(
                         dict(result_usage_obs)
                         if isinstance(result_usage_obs, dict)
@@ -1851,63 +1881,81 @@ class HLWorkerHarborAgent(BaseAgent):
             }),
         }
 
+    @staticmethod
+    def _snapshot_agent_usage(agent: Any) -> tuple[dict[str, int], dict[str, Any] | None]:
+        snapshot_fn = getattr(agent, "snapshot_live_usage_state", None)
+        if callable(snapshot_fn):
+            usage, live_obs = snapshot_fn()
+            return (
+                dict(usage or {}),
+                dict(live_obs) if isinstance(live_obs, dict) else None,
+            )
+        usage = dict(getattr(agent, "token_usage", {}) or {})
+        live_obs_getter = getattr(agent, "live_token_usage_observation", None)
+        live_obs = live_obs_getter() if callable(live_obs_getter) else None
+        return usage, (dict(live_obs) if isinstance(live_obs, dict) else None)
+
     def _snapshot_cancelled_metrics(self, agent: HLAgent, context: AgentContext,
                                     run_id: str, task_id: str) -> None:
-        observed = getattr(agent, "_model_requests_observed", False)
-        count = valid_turn_count(getattr(agent, "turn_count", None)) if observed else None
-        usage = dict(getattr(agent, "token_usage", {}) or {})
-        live_obs_getter = getattr(agent, "live_token_usage_observation", None)
-        live_usage_obs = live_obs_getter() if callable(live_obs_getter) else None
-        history = getattr(agent, "tool_call_history", None)
-        outcomes = list(history) if isinstance(history, list) else None
-        with self._trajectory_lock:
-            if self._active_run_id != run_id:
-                return
-            context.n_input_tokens = usage.get("input")
-            context.n_cache_tokens = usage.get("cache")
-            context.n_output_tokens = usage.get("output")
-            metadata: dict[str, Any] = {
-                "worker_status": "cancelled", "worker_verified": False,
-                **worker_metrics_metadata(count, "partial" if observed else "unknown",
-                                          "worker_metrics_v1" if observed else "legacy"),
-                "tool_calls": len(outcomes) if outcomes is not None else None,
-            }
-            if isinstance(live_usage_obs, dict):
-                metadata["token_usage_observation"] = dict(live_usage_obs)
-            context.metadata = metadata
-            self._append_metrics_snapshot(context, run_id, task_id)
-            live_events = list(self._live_events)
-            if not live_events:
-                agent_traj = getattr(agent, "trajectory", None)
-                if isinstance(agent_traj, list):
-                    live_events = list(agent_traj)
-            self._write_atif_atomic_unlocked(
-                outcomes or [],
-                live_events,
-                token_usage=usage,
-                token_usage_observation=live_usage_obs,
-            )
+        # Lock order: acquire agent._live_state_lock BEFORE self._trajectory_lock
+        # (matching HLAgent._append_trajectory -> _live_trajectory_sink) so
+        # token_usage, live_usage_obs, tool_call_history, and _live_events are
+        # captured atomically without cross-turn tearing.
+        live_lock = getattr(agent, "_live_state_lock", None)
+        with (live_lock if live_lock is not None else nullcontext()):
+            with self._trajectory_lock:
+                if self._active_run_id != run_id:
+                    return
+                observed = getattr(agent, "_model_requests_observed", False)
+                count = valid_turn_count(getattr(agent, "turn_count", None)) if observed else None
+                usage, live_usage_obs = self._snapshot_agent_usage(agent)
+                history = getattr(agent, "tool_call_history", None)
+                outcomes = list(history) if isinstance(history, list) else None
+                context.n_input_tokens = usage.get("input")
+                context.n_cache_tokens = usage.get("cache")
+                context.n_output_tokens = usage.get("output")
+                metadata: dict[str, Any] = {
+                    "worker_status": "cancelled", "worker_verified": False,
+                    **worker_metrics_metadata(count, "partial" if observed else "unknown",
+                                              "worker_metrics_v1" if observed else "legacy"),
+                    "tool_calls": len(outcomes) if outcomes is not None else None,
+                }
+                if isinstance(live_usage_obs, dict):
+                    metadata["token_usage_observation"] = dict(live_usage_obs)
+                context.metadata = metadata
+                self._append_metrics_snapshot(context, run_id, task_id)
+                live_events = list(self._live_events)
+                if not live_events:
+                    agent_traj = getattr(agent, "trajectory", None)
+                    if isinstance(agent_traj, list):
+                        live_events = list(agent_traj)
+                self._write_atif_atomic_unlocked(
+                    outcomes or [],
+                    live_events,
+                    token_usage=usage,
+                    token_usage_observation=live_usage_obs,
+                )
 
     def _flush_live_atif_best_effort(self, agent: HLAgent, run_id: str) -> None:
-        usage = dict(getattr(agent, "token_usage", {}) or {})
-        live_obs_getter = getattr(agent, "live_token_usage_observation", None)
-        live_usage_obs = live_obs_getter() if callable(live_obs_getter) else None
-        history = getattr(agent, "tool_call_history", None)
-        outcomes = list(history) if isinstance(history, list) else []
-        with self._trajectory_lock:
-            if self._active_run_id != run_id:
-                return
-            live_events = list(self._live_events)
-            if not live_events:
-                agent_traj = getattr(agent, "trajectory", None)
-                if isinstance(agent_traj, list):
-                    live_events = list(agent_traj)
-            self._write_atif_atomic_unlocked(
-                outcomes,
-                live_events,
-                token_usage=usage,
-                token_usage_observation=live_usage_obs,
-            )
+        live_lock = getattr(agent, "_live_state_lock", None)
+        with (live_lock if live_lock is not None else nullcontext()):
+            with self._trajectory_lock:
+                if self._active_run_id != run_id:
+                    return
+                usage, live_usage_obs = self._snapshot_agent_usage(agent)
+                history = getattr(agent, "tool_call_history", None)
+                outcomes = list(history) if isinstance(history, list) else []
+                live_events = list(self._live_events)
+                if not live_events:
+                    agent_traj = getattr(agent, "trajectory", None)
+                    if isinstance(agent_traj, list):
+                        live_events = list(agent_traj)
+                self._write_atif_atomic_unlocked(
+                    outcomes,
+                    live_events,
+                    token_usage=usage,
+                    token_usage_observation=live_usage_obs,
+                )
 
     def _append_metrics_snapshot(self, context: AgentContext, run_id: str, task_id: str) -> None:
         event = {"type": "worker_metrics_snapshot", "run_id": run_id, "task_id": task_id,
@@ -2428,12 +2476,16 @@ class HLWorkerHarborAgent(BaseAgent):
             return None
 
         recovered_usage, recovered_obs = recover_usage_from_trajectory(usage_obs_events)
-        explicit_usage = {
-            key: val
-            for key, val in (token_usage or {}).items()
-            if key in {"input", "cache", "output"} and _valid_nonneg_int(val) is not None
-        }
-        effective_usage = explicit_usage if explicit_usage else recovered_usage
+        explicit_usage: dict[str, int] | None = (
+            {
+                key: val
+                for key, val in token_usage.items()
+                if key in {"input", "cache", "output"} and _valid_nonneg_int(val) is not None
+            }
+            if token_usage is not None
+            else None
+        )
+        effective_usage = explicit_usage if explicit_usage is not None else recovered_usage
         effective_obs = (
             dict(token_usage_observation)
             if isinstance(token_usage_observation, dict)
@@ -2448,9 +2500,61 @@ class HLWorkerHarborAgent(BaseAgent):
         total_tokens_total: int | None = None
         uncached_input_tokens: int | None = None
 
+        obs_status = str(effective_obs.get("status") or "") if isinstance(effective_obs, dict) else ""
+        obs_unknown = (
+            {str(f) for f in (effective_obs.get("unknown_fields") or []) if str(f)}
+            if isinstance(effective_obs, dict)
+            else set()
+        )
+        obs_diagnostics = (
+            {str(d) for d in (effective_obs.get("diagnostics") or []) if str(d)}
+            if isinstance(effective_obs, dict)
+            else set()
+        )
+        input_invalid_markers = (
+            "invalid_input",
+            "conflicting_input",
+            "cache_exceeds_input",
+            "invalid_or_conflicting_input",
+            "invalid_cache_creation_or_input_total",
+        )
+        all_fields_unknown_invalid = (
+            obs_status == "invalid"
+            and explicit_usage == {}
+            and (not obs_unknown or {"input", "cache", "output"} <= obs_unknown)
+        )
+        prompt_tainted = all_fields_unknown_invalid or (
+            obs_status == "invalid"
+            and any(
+                any(marker in diag for marker in input_invalid_markers)
+                for diag in obs_diagnostics
+            )
+        )
+        output_tainted = all_fields_unknown_invalid or (
+            obs_status == "invalid"
+            and (
+                "output" in obs_unknown
+                or any(
+                    any(
+                        marker in diag
+                        for marker in (
+                            "invalid_output",
+                            "conflicting_output",
+                            "invalid_or_conflicting_output",
+                        )
+                    )
+                    for diag in obs_diagnostics
+                )
+            )
+        )
+
         exclusive_schema = (
             not isinstance(effective_obs, dict)
             or effective_obs.get("schema") == USAGE_SCHEMA
+        )
+        legacy_bridge_exclusive = bool(usage_obs_events) and all(
+            e.get("schema") in {USAGE_SCHEMA, "legacy_bridge_inclusive_input"}
+            for e in usage_obs_events
         )
         if "input" in effective_usage and exclusive_schema:
             uncached_input_tokens = effective_usage["input"]
@@ -2458,6 +2562,22 @@ class HLWorkerHarborAgent(BaseAgent):
             total_cached_tokens = effective_usage["cache"]
         if "output" in effective_usage:
             total_completion_tokens = effective_usage["output"]
+
+        obs_prompt_tokens: int | None = None
+        if usage_obs_events and not prompt_tainted:
+            last_obs = usage_obs_events[-1]
+            cum_prompt = _valid_nonneg_int(last_obs.get("cumulative_prompt_tokens"))
+            if cum_prompt is not None:
+                obs_prompt_tokens = cum_prompt
+            else:
+                per_turn_prompts = [
+                    _valid_nonneg_int(e.get("prompt_tokens")) for e in usage_obs_events
+                ]
+                if all(v is not None for v in per_turn_prompts):
+                    prompt_sum = sum(v for v in per_turn_prompts if v is not None)
+                    if prompt_sum <= 2**63 - 1:
+                        obs_prompt_tokens = prompt_sum
+
         if (
             exclusive_schema
             and uncached_input_tokens is not None
@@ -2466,24 +2586,31 @@ class HLWorkerHarborAgent(BaseAgent):
             prompt_sum = uncached_input_tokens + total_cached_tokens
             if prompt_sum <= 2**63 - 1:
                 total_prompt_tokens = prompt_sum
-        elif not exclusive_schema and "input" in effective_usage:
-            total_prompt_tokens = effective_usage["input"]
+        elif (
+            obs_prompt_tokens is not None
+            and (total_cached_tokens is None or obs_prompt_tokens >= total_cached_tokens)
+        ):
+            total_prompt_tokens = obs_prompt_tokens
+        elif not exclusive_schema:
+            if legacy_bridge_exclusive:
+                if "input" in effective_usage and total_cached_tokens is not None:
+                    prompt_sum = effective_usage["input"] + total_cached_tokens
+                    if prompt_sum <= 2**63 - 1:
+                        total_prompt_tokens = prompt_sum
+            elif "input" in effective_usage:
+                if (
+                    total_cached_tokens is not None
+                    and effective_usage["input"] < total_cached_tokens
+                ):
+                    prompt_sum = effective_usage["input"] + total_cached_tokens
+                    if prompt_sum <= 2**63 - 1:
+                        total_prompt_tokens = prompt_sum
+                else:
+                    total_prompt_tokens = effective_usage["input"]
 
         if usage_obs_events:
             # Prefer exact cumulative raw counters across all calls when present.
             last_obs = usage_obs_events[-1]
-            if total_prompt_tokens is None:
-                cum_prompt = _valid_nonneg_int(last_obs.get("cumulative_prompt_tokens"))
-                if cum_prompt is not None:
-                    total_prompt_tokens = cum_prompt
-                else:
-                    per_turn_prompts = [
-                        _valid_nonneg_int(e.get("prompt_tokens")) for e in usage_obs_events
-                    ]
-                    if all(v is not None for v in per_turn_prompts):
-                        prompt_sum = sum(v for v in per_turn_prompts if v is not None)
-                        if prompt_sum <= 2**63 - 1:
-                            total_prompt_tokens = prompt_sum
             cum_reasoning = _valid_nonneg_int(last_obs.get("cumulative_reasoning_tokens"))
             if cum_reasoning is not None:
                 reasoning_tokens_total = cum_reasoning
@@ -2495,9 +2622,10 @@ class HLWorkerHarborAgent(BaseAgent):
                     reasoning_sum = sum(v for v in per_turn_reasoning if v is not None)
                     if reasoning_sum <= 2**63 - 1:
                         reasoning_tokens_total = reasoning_sum
-            cum_total = _valid_nonneg_int(last_obs.get("cumulative_total_tokens"))
-            if cum_total is not None:
-                total_tokens_total = cum_total
+            if not prompt_tainted and not output_tainted:
+                cum_total = _valid_nonneg_int(last_obs.get("cumulative_total_tokens"))
+                if cum_total is not None:
+                    total_tokens_total = cum_total
 
         # Fallback to summing direct step metrics only when no explicit usage or
         # token_usage_observation events were present.
@@ -2506,7 +2634,12 @@ class HLWorkerHarborAgent(BaseAgent):
             for step in steps
             if step.get("source") == "agent" and isinstance(step.get("metrics"), dict)
         ]
-        if step_metrics_list and not effective_usage and not usage_obs_events:
+        if (
+            step_metrics_list
+            and explicit_usage is None
+            and not effective_usage
+            and not usage_obs_events
+        ):
             prompts = [_valid_nonneg_int(m.get("prompt_tokens")) for m in step_metrics_list]
             if all(v is not None for v in prompts):
                 total_prompt_tokens = sum(v for v in prompts if v is not None)
@@ -2518,6 +2651,12 @@ class HLWorkerHarborAgent(BaseAgent):
             caches = [_valid_nonneg_int(m.get("cached_tokens")) for m in step_metrics_list]
             if all(v is not None for v in caches):
                 total_cached_tokens = sum(v for v in caches if v is not None)
+            if (
+                total_prompt_tokens is not None
+                and total_cached_tokens is not None
+                and total_prompt_tokens < total_cached_tokens
+            ):
+                total_prompt_tokens = None
         if step_metrics_list:
             costs = [_valid_nonneg_float(m.get("cost_usd")) for m in step_metrics_list]
             if all(v is not None for v in costs):

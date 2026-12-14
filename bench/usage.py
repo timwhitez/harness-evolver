@@ -312,6 +312,8 @@ def _recover_usage_from_observation_events(
 
     all_v1 = all(event.get("schema") == USAGE_SCHEMA for event in obs_events)
     any_invalid = any(event.get("status") == "invalid" for event in obs_events)
+    any_incomplete = any(event.get("status") == "incomplete" for event in obs_events)
+    any_unknown = any(event.get("status") == "unknown" for event in obs_events)
     diagnostics = sorted({
         str(reason)
         for event in obs_events
@@ -367,6 +369,11 @@ def _recover_usage_from_observation_events(
                 for event in obs_events
                 for f in (event.get("unknown_fields") or [])
             }
+            if any(
+                event.get("status") == "invalid" and not (event.get("unknown_fields") or [])
+                for event in obs_events
+            ):
+                all_unknown.update({"input", "cache", "output"})
             recovered_cum: dict[str, int] = {}
             for key in ("input", "cache", "output"):
                 if key in all_unknown:
@@ -376,10 +383,30 @@ def _recover_usage_from_observation_events(
                     recovered_cum[key] = val
             if recovered_cum:
                 obs = summarize_usage_observations(obs_events, recovered_cum)
-                if not all_v1 and obs["status"] == "complete":
+                if any_invalid:
+                    obs["status"] = "invalid"
+                elif any_incomplete:
+                    obs["status"] = "incomplete"
+                elif any_unknown:
                     obs["status"] = "unknown"
+                elif not all_v1 and obs["status"] == "complete":
+                    obs["status"] = "unknown"
+                if diagnostics:
+                    obs["diagnostics"] = diagnostics
                 obs["recovered_from"] = "trajectory.jsonl"
                 return recovered_cum, obs
+        if any_invalid or any_incomplete or any_unknown:
+            obs = summarize_usage_observations(obs_events, {})
+            if any_invalid:
+                obs["status"] = "invalid"
+            elif any_incomplete:
+                obs["status"] = "incomplete"
+            else:
+                obs["status"] = "unknown"
+            if diagnostics:
+                obs["diagnostics"] = diagnostics
+            obs["recovered_from"] = "trajectory.jsonl"
+            return {}, obs
         return {}, None
 
     recovered: dict[str, int] = {}
@@ -392,6 +419,10 @@ def _recover_usage_from_observation_events(
     obs = summarize_usage_observations(obs_events, recovered)
     if any_invalid:
         obs["status"] = "invalid"
+    elif any_incomplete:
+        obs["status"] = "incomplete"
+    elif any_unknown and obs["status"] == "complete":
+        obs["status"] = "unknown"
     elif not all_v1 and obs["status"] == "complete":
         obs["status"] = "unknown"
     if diagnostics:
@@ -442,29 +473,28 @@ def _recover_usage_from_atif(
                     and cached_val <= prompt_val
                 ):
                     recovered["input"] = prompt_val - cached_val
-            if recovered or status in {"incomplete", "invalid"}:
-                final_unknown = sorted(
-                    unknown_fields | ({"input", "cache", "output"} - recovered.keys())
-                )
-                if status == "invalid":
-                    obs_status = "invalid"
-                elif status == "complete" and not final_unknown:
-                    obs_status = "complete"
-                elif status in {"incomplete", "complete"}:
-                    obs_status = "incomplete"
-                else:
-                    obs_status = "unknown"
-                obs: dict[str, Any] = {
-                    "schema": USAGE_SCHEMA,
-                    "status": obs_status,
-                    "unknown_fields": final_unknown,
-                    "diagnostics": diagnostics,
-                    "recovered_from": "trajectory.json",
-                }
-                calls_val = _valid_usage_int(extra.get("calls"))
-                if calls_val is not None:
-                    obs["calls"] = calls_val
-                return recovered, obs
+            final_unknown = sorted(
+                unknown_fields | ({"input", "cache", "output"} - recovered.keys())
+            )
+            if status == "invalid":
+                obs_status = "invalid"
+            elif status == "complete" and not final_unknown:
+                obs_status = "complete"
+            elif status in {"incomplete", "complete"}:
+                obs_status = "incomplete"
+            else:
+                obs_status = "unknown"
+            obs: dict[str, Any] = {
+                "schema": USAGE_SCHEMA,
+                "status": obs_status,
+                "unknown_fields": final_unknown,
+                "diagnostics": diagnostics,
+                "recovered_from": "trajectory.json",
+            }
+            calls_val = _valid_usage_int(extra.get("calls"))
+            if calls_val is not None:
+                obs["calls"] = calls_val
+            return recovered, obs
 
         # Generic ATIF final_metrics without explicit worker_usage_v1 provenance:
         # keep schema="legacy" so we never upgrade into the strict v1 allowlist,

@@ -16,14 +16,14 @@ import pytest
 from bench.agent import HLAgent
 from bench.harbor import HarborRunner
 from bench.harbor_adapter import HLWorkerHarborAgent
-from bench.usage import USAGE_SCHEMA
+from bench.usage import USAGE_SCHEMA, recover_usage_from_trajectory
 from bench.worker_metrics import extract_trial_exclusive_usage
 from harness.tools.base import ToolDef, ToolResult, ToolSchema
 from harness.tools.done import DoneTool
 from harness.tools.registry import ToolRegistry
 from harness.tools.todo import TodoReadTool, TodoStore
 from hl import submission_evidence as evidence
-from hl.types import TrialStatus
+from hl.types import TaskDifficulty, TaskDomain, TrialResult, TrialStatus
 
 
 @pytest.fixture(scope="module")
@@ -938,3 +938,660 @@ def test_readonly_redirections_and_quoted_gt_do_not_trigger_verification_checkpo
 
     checkpoints = [e for e in result.trajectory if e.get("type") == "verification_checkpoint"]
     assert checkpoints == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Live-Fix Review Round 1 regressions (#67-1, #67-2, #67-5, #67-6, #67-7)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("obs_status", "diagnostics"),
+    [
+        ("invalid", ["invalid_input"]),
+        ("incomplete", ["missing_input", "missing_cache", "missing_output"]),
+        ("unknown", ["provider_unknown"]),
+    ],
+)
+def test_recover_usage_from_trajectory_fails_closed_on_empty_noncomplete_events(
+    obs_status: str,
+    diagnostics: list[str],
+) -> None:
+    events = [
+        {
+            "type": "token_usage_observation",
+            "turn": 1,
+            "schema": USAGE_SCHEMA,
+            "status": obs_status,
+            "unknown_fields": ["input", "cache", "output"],
+            "diagnostics": diagnostics,
+            "usage": {},
+            "cumulative_usage": {},
+        }
+    ]
+    atif_doc = {
+        "schema_version": "ATIF-v1.4",
+        "final_metrics": {
+            "total_steps": 1,
+            "total_prompt_tokens": 999,
+            "total_completion_tokens": 88,
+        },
+        "steps": [],
+    }
+
+    # Must NOT fall through to legacy ATIF final_metrics.
+    usage_with_atif, obs_with_atif = recover_usage_from_trajectory(events, atif_doc=atif_doc)
+    assert usage_with_atif == {}
+    assert obs_with_atif is not None
+    assert obs_with_atif["schema"] == USAGE_SCHEMA
+    assert obs_with_atif["status"] == obs_status
+    assert obs_with_atif["unknown_fields"] == ["cache", "input", "output"]
+    assert obs_with_atif["diagnostics"] == sorted(diagnostics)
+    assert obs_with_atif["recovered_from"] == "trajectory.jsonl"
+
+    # Must NOT drop observation when atif_doc is None.
+    usage_without_atif, obs_without_atif = recover_usage_from_trajectory(events, atif_doc=None)
+    assert usage_without_atif == {}
+    assert obs_without_atif == obs_with_atif
+
+
+@pytest.mark.parametrize("atif_status", ["unknown", "invalid", "incomplete"])
+def test_recover_usage_from_atif_v1_schema_never_falls_through_to_legacy(
+    atif_status: str,
+) -> None:
+    atif_doc = {
+        "schema_version": "ATIF-v1.4",
+        "session_id": "s-v1-closed",
+        "agent": {"name": "hl-worker", "version": "0.1.0"},
+        "steps": [
+            {
+                "step_id": 1,
+                "source": "agent",
+                "message": "tool_call:bash",
+                "metrics": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 100,
+                },
+            }
+        ],
+        "final_metrics": {
+            "total_steps": 1,
+            "total_prompt_tokens": 500,
+            "total_completion_tokens": 100,
+            "extra": {
+                "token_usage_schema": USAGE_SCHEMA,
+                "token_usage_status": atif_status,
+                "unknown_fields": ["input", "cache", "output"],
+                "diagnostics": ["upstream_tainted"],
+                "calls": 2,
+            },
+        },
+    }
+    Trajectory.model_validate(atif_doc, strict=True)
+
+    recovered, obs = recover_usage_from_trajectory([], atif_doc=atif_doc)
+    assert recovered == {}
+    assert obs == {
+        "schema": USAGE_SCHEMA,
+        "status": atif_status,
+        "unknown_fields": ["cache", "input", "output"],
+        "diagnostics": ["upstream_tainted"],
+        "recovered_from": "trajectory.json",
+        "calls": 2,
+    }
+
+
+def test_partial_publish_clears_stale_turn1_context_tokens_when_turn2_drops_fields(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "stale_ctx"
+    adapter = HLWorkerHarborAgent(logs_dir=agent_dir, model_name="MiniMax-M4")
+    run_id = "run-stale-clear"
+    adapter._reset_live_trajectory(run_id)
+
+    context = SimpleNamespace(
+        n_input_tokens=100,
+        n_cache_tokens=500,
+        n_output_tokens=50,
+        metadata={
+            "worker_status": "cancelled",
+            "worker_verified": False,
+            "turn_count": 1,
+            "tool_calls": 1,
+            "worker_metrics_observation": {
+                "schema": "worker_metrics_v1",
+                "status": "partial",
+            },
+            "token_usage_observation": {
+                "schema": USAGE_SCHEMA,
+                "status": "complete",
+                "calls": 1,
+                "unknown_fields": [],
+                "diagnostics": [],
+            },
+        },
+    )
+
+    late_incomplete = TrialResult(
+        trial_id="t-stale",
+        task_id="t-stale",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.ERROR,
+        turn_count=2,
+        token_usage={"output": 80},
+        metadata={
+            "worker_metrics_observation": {
+                "schema": "worker_metrics_v1",
+                "status": "partial",
+            },
+            "token_usage_observation": {
+                "schema": USAGE_SCHEMA,
+                "status": "incomplete",
+                "calls": 2,
+                "unknown_fields": ["cache", "input"],
+                "diagnostics": ["missing_cache"],
+            },
+        },
+    )
+    adapter._publish_worker_result(late_incomplete, context, run_id, partial=True)
+    assert context.n_input_tokens is None
+    assert context.n_cache_tokens is None
+    assert context.n_output_tokens == 80
+    assert context.metadata["token_usage_observation"]["status"] == "incomplete"
+    assert context.metadata["token_usage_observation"]["unknown_fields"] == ["cache", "input"]
+
+    # When an invalid run drops all fields, all three context counters clear to None.
+    late_invalid = TrialResult(
+        trial_id="t-stale",
+        task_id="t-stale",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.MEDIUM,
+        status=TrialStatus.ERROR,
+        turn_count=3,
+        token_usage={},
+        metadata={
+            "worker_metrics_observation": {
+                "schema": "worker_metrics_v1",
+                "status": "partial",
+            },
+            "token_usage_observation": {
+                "schema": USAGE_SCHEMA,
+                "status": "invalid",
+                "calls": 3,
+                "unknown_fields": ["cache", "input", "output"],
+                "diagnostics": ["invalid_input", "invalid_output"],
+            },
+        },
+    )
+    adapter._publish_worker_result(late_invalid, context, run_id, partial=True)
+    assert context.n_input_tokens is None
+    assert context.n_cache_tokens is None
+    assert context.n_output_tokens is None
+    atif = Trajectory.model_validate(
+        json.loads((agent_dir / "trajectory.json").read_text(encoding="utf-8")),
+        strict=True,
+    )
+    assert atif.final_metrics is not None
+    assert atif.final_metrics.total_prompt_tokens is None
+    assert atif.final_metrics.total_cached_tokens is None
+    assert atif.final_metrics.total_completion_tokens is None
+    assert atif.final_metrics.extra is not None
+    assert atif.final_metrics.extra["token_usage_status"] == "invalid"
+    assert "uncached_input_tokens" not in atif.final_metrics.extra
+
+
+def test_build_atif_final_metrics_respects_explicit_empty_usage_and_legacy_bridge_prompt(
+    tmp_path: Path,
+) -> None:
+    adapter = HLWorkerHarborAgent(logs_dir=tmp_path / "atif_metrics", model_name="MiniMax-M4")
+
+    # 1. Explicit token_usage={} on an invalid run must NOT be overridden by recovered_usage.
+    turn1_complete = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": USAGE_SCHEMA,
+        "status": "complete",
+        "unknown_fields": [],
+        "diagnostics": [],
+        "usage": {"input": 100, "cache": 900, "output": 40},
+        "cumulative_usage": {"input": 100, "cache": 900, "output": 40},
+        "prompt_tokens": 1000,
+        "cached_tokens": 900,
+        "completion_tokens": 40,
+        "total_tokens": 1040,
+        "cumulative_prompt_tokens": 1000,
+        "cumulative_cached_tokens": 900,
+        "cumulative_completion_tokens": 40,
+        "cumulative_total_tokens": 1040,
+    }
+    invalid_atif = adapter._build_atif_trajectory(
+        [],
+        [turn1_complete],
+        token_usage={},
+        token_usage_observation={
+            "schema": USAGE_SCHEMA,
+            "status": "invalid",
+            "calls": 2,
+            "unknown_fields": ["cache", "input", "output"],
+            "diagnostics": ["invalid_input", "invalid_output"],
+        },
+    )
+    validated_invalid = Trajectory.model_validate(invalid_atif, strict=True)
+    assert validated_invalid.final_metrics is not None
+    assert validated_invalid.final_metrics.total_prompt_tokens is None
+    assert validated_invalid.final_metrics.total_cached_tokens is None
+    assert validated_invalid.final_metrics.total_completion_tokens is None
+    assert validated_invalid.final_metrics.extra is not None
+    assert validated_invalid.final_metrics.extra["token_usage_status"] == "invalid"
+    assert validated_invalid.final_metrics.extra["unknown_fields"] == ["cache", "input", "output"]
+    assert "uncached_input_tokens" not in validated_invalid.final_metrics.extra
+    assert "total_tokens" not in validated_invalid.final_metrics.extra
+
+    # 2. legacy_bridge_inclusive_input with Rust exclusive input=500, cache=1500, cumulative_prompt=2000:
+    # total_prompt_tokens must be 2000 (>= total_cached_tokens=1500), never 500 < 1500.
+    legacy_bridge_event = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": "legacy_bridge_inclusive_input",
+        "status": "complete",
+        "unknown_fields": [],
+        "diagnostics": [],
+        "usage": {"input": 500, "cache": 1500, "output": 100},
+        "cumulative_usage": {"input": 500, "cache": 1500, "output": 100},
+        "prompt_tokens": 2000,
+        "cached_tokens": 1500,
+        "completion_tokens": 100,
+        "total_tokens": 2100,
+        "cumulative_prompt_tokens": 2000,
+        "cumulative_cached_tokens": 1500,
+        "cumulative_completion_tokens": 100,
+        "cumulative_total_tokens": 2100,
+    }
+    legacy_atif = adapter._build_atif_trajectory(
+        [],
+        [legacy_bridge_event],
+        token_usage={"input": 500, "cache": 1500, "output": 100},
+        token_usage_observation={
+            "schema": "legacy",
+            "status": "complete",
+            "calls": 1,
+            "unknown_fields": [],
+            "diagnostics": [],
+        },
+    )
+    validated_legacy = Trajectory.model_validate(legacy_atif, strict=True)
+    assert validated_legacy.final_metrics is not None
+    assert validated_legacy.final_metrics.total_prompt_tokens == 2000
+    assert validated_legacy.final_metrics.total_cached_tokens == 1500
+    assert validated_legacy.final_metrics.total_completion_tokens == 100
+    assert (
+        validated_legacy.final_metrics.total_prompt_tokens
+        >= validated_legacy.final_metrics.total_cached_tokens
+    )
+    assert validated_legacy.final_metrics.extra is not None
+    assert validated_legacy.final_metrics.extra["total_tokens"] == 2100
+    assert "uncached_input_tokens" not in validated_legacy.final_metrics.extra
+
+    # 3. legacy_bridge_inclusive_input without cumulative_prompt_tokens falls back to input + cache.
+    legacy_bridge_no_raw = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": "legacy_bridge_inclusive_input",
+        "status": "complete",
+        "unknown_fields": [],
+        "diagnostics": [],
+        "usage": {"input": 500, "cache": 1500, "output": 100},
+        "cumulative_usage": {"input": 500, "cache": 1500, "output": 100},
+    }
+    legacy_fallback_atif = adapter._build_atif_trajectory(
+        [],
+        [legacy_bridge_no_raw],
+        token_usage={"input": 500, "cache": 1500, "output": 100},
+        token_usage_observation={
+            "schema": "legacy",
+            "status": "complete",
+            "calls": 1,
+            "unknown_fields": [],
+            "diagnostics": [],
+        },
+    )
+    validated_fallback = Trajectory.model_validate(legacy_fallback_atif, strict=True)
+    assert validated_fallback.final_metrics is not None
+    assert validated_fallback.final_metrics.total_prompt_tokens == 2000
+    assert validated_fallback.final_metrics.total_cached_tokens == 1500
+
+
+def test_concurrent_live_append_and_cancelled_snapshot_never_tears_across_turns(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    agent_dir = tmp_path / "thread_safe_snapshot"
+    adapter = HLWorkerHarborAgent(logs_dir=agent_dir, model_name="MiniMax-M4")
+    run_id = "run-concurrent-snapshot"
+    live_path = adapter._reset_live_trajectory(run_id)
+
+    registry, _, _ = _build_registry()
+    agent = HLAgent(tool_registry=registry)
+    agent._initialize_run_state("Run task", {"task_id": "race-task"})
+    agent.trajectory_event_sink = adapter._live_trajectory_sink(live_path, run_id)
+
+    # Expected cumulative state after each turn k (1..=40).
+    # Turns 1..20 are complete; Turn 21 drops input/cache (incomplete), continuing output only.
+    expected_by_calls: dict[int, tuple[dict[str, int], str, int, int]] = {}
+    events_to_emit: list[dict] = []
+    cum_in, cum_cache, cum_out, cum_prompt, cum_reason = 0, 0, 0, 0, 0
+    for turn in range(1, 41):
+        cum_out += 10
+        cum_prompt += 100
+        cum_reason += 5
+        if turn <= 20:
+            cum_in += 20
+            cum_cache += 80
+            cum_usage = {"input": cum_in, "cache": cum_cache, "output": cum_out}
+            ev = {
+                "type": "token_usage_observation",
+                "turn": turn,
+                "schema": USAGE_SCHEMA,
+                "status": "complete",
+                "unknown_fields": [],
+                "diagnostics": [],
+                "usage": {"input": 20, "cache": 80, "output": 10},
+                "cumulative_usage": dict(cum_usage),
+                "prompt_tokens": 100,
+                "cached_tokens": 80,
+                "completion_tokens": 10,
+                "reasoning_tokens": 5,
+                "total_tokens": 110,
+                "cumulative_prompt_tokens": cum_prompt,
+                "cumulative_cached_tokens": cum_cache,
+                "cumulative_completion_tokens": cum_out,
+                "cumulative_reasoning_tokens": cum_reason,
+                "cumulative_total_tokens": cum_prompt + cum_out,
+            }
+            expected_by_calls[turn] = (cum_usage, "complete", cum_prompt, cum_reason)
+        else:
+            cum_usage = {"output": cum_out}
+            ev = {
+                "type": "token_usage_observation",
+                "turn": turn,
+                "schema": USAGE_SCHEMA,
+                "status": "incomplete",
+                "unknown_fields": ["input", "cache"],
+                "diagnostics": ["missing_cache"],
+                "usage": {"output": 10},
+                "cumulative_usage": dict(cum_usage),
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "reasoning_tokens": 5,
+                "total_tokens": 110,
+                "cumulative_prompt_tokens": cum_prompt,
+                "cumulative_completion_tokens": cum_out,
+                "cumulative_reasoning_tokens": cum_reason,
+                "cumulative_total_tokens": cum_prompt + cum_out,
+            }
+            expected_by_calls[turn] = (cum_usage, "incomplete", cum_prompt, cum_reason)
+        events_to_emit.append(ev)
+
+    writer_done = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer() -> None:
+        try:
+            for ev in events_to_emit:
+                agent.turn_count = ev["turn"]
+                agent._append_trajectory(ev)
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            errors.append(exc)
+        finally:
+            writer_done.set()
+
+    def reader() -> None:
+        try:
+            while not writer_done.is_set():
+                usage, obs = agent.snapshot_live_usage_state()
+                if obs is None:
+                    assert usage == {}
+                else:
+                    calls = obs["calls"]
+                    exp_usage, exp_status, _, _ = expected_by_calls[calls]
+                    assert usage == exp_usage, f"torn usage at calls={calls}: {usage} != {exp_usage}"
+                    assert obs["status"] == exp_status
+
+                ctx = SimpleNamespace()
+                adapter._snapshot_cancelled_metrics(agent, ctx, run_id, "race-task")
+                ctx_obs = ctx.metadata.get("token_usage_observation")
+                if isinstance(ctx_obs, dict):
+                    calls = ctx_obs["calls"]
+                    exp_usage, exp_status, exp_prompt, exp_reason = expected_by_calls[calls]
+                    assert ctx.n_input_tokens == exp_usage.get("input")
+                    assert ctx.n_cache_tokens == exp_usage.get("cache")
+                    assert ctx.n_output_tokens == exp_usage.get("output")
+                    assert ctx_obs["status"] == exp_status
+                    atif = Trajectory.model_validate(
+                        json.loads((agent_dir / "trajectory.json").read_text(encoding="utf-8")),
+                        strict=True,
+                    )
+                    assert atif.final_metrics is not None
+                    assert atif.final_metrics.extra is not None
+                    assert atif.final_metrics.extra["calls"] == calls
+                    assert atif.final_metrics.total_prompt_tokens == exp_prompt
+                    assert atif.final_metrics.total_completion_tokens == exp_usage["output"]
+                    assert atif.final_metrics.extra["reasoning_tokens"] == exp_reason
+                    assert atif.final_metrics.extra["total_tokens"] == exp_prompt + exp_usage["output"]
+
+                adapter._flush_live_atif_best_effort(agent, run_id)
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            errors.append(exc)
+
+    t_writer = threading.Thread(target=writer, daemon=True)
+    t_reader = threading.Thread(target=reader, daemon=True)
+    t_writer.start()
+    t_reader.start()
+    t_writer.join(timeout=15)
+    t_reader.join(timeout=15)
+    assert not t_writer.is_alive(), "writer thread deadlocked"
+    assert not t_reader.is_alive(), "reader thread deadlocked"
+    assert errors == []
+
+
+def test_bash_amp_redirection_triggers_and_shell_comments_do_not_trigger_checkpoint(
+    worker_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HL_WORKER_RUST_BIN", str(worker_binary))
+
+    # 1. Read-only commands with unquoted # comments containing `->` / `>` and non-file >& must not trigger.
+    registry1, _, _ = _build_registry()
+    readonly_commands = [
+        "ls -la # inspect A -> B",
+        "# check count > 0\ngit status",
+        "ls -la;# note > /tmp/fake",
+        "echo status >& /dev/null",
+        "echo status >&2",
+        "echo status >&-",
+    ]
+    script1 = [
+        _llm_response(
+            [("bash", {"command": cmd})],
+            _usage_payload(prompt_tokens=100, cached_tokens=80, completion_tokens=10),
+        )
+        for cmd in readonly_commands
+    ]
+    script1.append(
+        _llm_response(
+            [("done", {"summary": "done"})],
+            _usage_payload(prompt_tokens=100, cached_tokens=80, completion_tokens=10),
+        )
+    )
+    monkeypatch.setattr("bench.agent.litellm.completion", lambda **_kw: script1.pop(0))
+    agent1 = HLAgent(tool_registry=registry1)
+    agent1.verification_checkpoint_min_tool_calls = 2
+    res1 = agent1.run("Inspect code", {"task_id": "comment-readonly"})
+    assert [e for e in res1.trajectory if e.get("type") == "verification_checkpoint"] == []
+
+    # 2. Bash >&file, >& file, and non-comment foo#bar > file DO mark workspace mutations.
+    registry2, _, _ = _build_registry()
+    mutating_commands = [
+        "echo hi >& /app/out.log",
+        "echo hi >&/app/out.log",
+        "echo foo#bar > /tmp/out",
+    ]
+    script2 = [
+        _llm_response(
+            [("bash", {"command": cmd})],
+            _usage_payload(prompt_tokens=100, cached_tokens=80, completion_tokens=10),
+        )
+        for cmd in mutating_commands
+    ]
+    script2.append(
+        _llm_response(
+            [("done", {"summary": "done"})],
+            _usage_payload(prompt_tokens=100, cached_tokens=80, completion_tokens=10),
+        )
+    )
+    monkeypatch.setattr("bench.agent.litellm.completion", lambda **_kw: script2.pop(0))
+    agent2 = HLAgent(tool_registry=registry2)
+    agent2.verification_checkpoint_min_tool_calls = 2
+    agent2.verification_checkpoint_cooldown_turns = 2
+    res2 = agent2.run("Generate files", {"task_id": "amp-redirect-mutates"})
+    checkpoints2 = [e for e in res2.trajectory if e.get("type") == "verification_checkpoint"]
+    assert len(checkpoints2) >= 1
+
+
+def test_rust_bridge_legacy_cache_exceeds_input_and_invalid_details_gating(
+    worker_binary: Path,
+) -> None:
+    proc = subprocess.Popen(
+        [str(worker_binary)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        start_req = {
+            "type": "start",
+            "request": {
+                "task_instruction": "Finish",
+                "task_context": {"task_id": "legacy-cache-gt-input"},
+                "initial_messages": [],
+                "initial_trajectory": [],
+                "tool_schemas": [],
+                "max_turns_audit": 0,
+                "model_used": "test-model",
+                "todo_items": [],
+                "verification_command": "",
+                "prompt_policy": {"tool_descriptions": ""},
+                "thresholds": {
+                    "compaction_char_threshold": 120000,
+                    "verification_checkpoint_turns": [],
+                    "verification_checkpoint_cooldown_turns": 4,
+                    "verification_checkpoint_max": 4,
+                    "verification_checkpoint_min_tool_calls": 4,
+                    "no_progress_checkpoint_tool_calls": 12,
+                    "no_progress_checkpoint_cooldown_turns": 8,
+                    "no_progress_checkpoint_max": 2,
+                    "late_no_progress_turn_percent": 70,
+                    "stalled_tool_loop_calls": 20,
+                    "stalled_tool_loop_cooldown_turns": 8,
+                    "stalled_tool_loop_max": 2,
+                    "deliverable_checkpoint_min_tool_calls": 8,
+                    "deliverable_checkpoint_cooldown_turns": 8,
+                    "deliverable_checkpoint_max": 2,
+                    "empty_response_recovery_limit": 3,
+                    "ephemeral_tool_output_max_chars": 4000,
+                    "ephemeral_tool_output_keep_recent": 4,
+                },
+            },
+        }
+        proc.stdin.write(json.dumps(start_req) + "\n")
+        proc.stdin.flush()
+
+        obs_events: list[dict] = []
+        final_result: dict | None = None
+        llm_calls = 0
+        for line in proc.stdout:
+            event = json.loads(line)
+            if event.get("type") == "llm_request":
+                llm_calls += 1
+                assert llm_calls <= 2, "unexpected extra llm_request from Rust worker"
+                # Legacy (!canonical) response with impossible cache > input and numeric usage_details.
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "type": "llm_response",
+                            "payload": {
+                                "message": {
+                                    "content": "",
+                                    "reasoning_content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "tc_done",
+                                            "name": "done",
+                                            "arguments": json.dumps({"summary": "all done"}),
+                                        }
+                                    ],
+                                },
+                                "usage": {
+                                    "prompt_tokens": 100,
+                                    "cache_read_input_tokens": 150,
+                                    "completion_tokens": 20,
+                                },
+                                "usage_observation": None,
+                                "usage_details": {
+                                    "prompt_tokens": 100,
+                                    "cached_tokens": 150,
+                                    "completion_tokens": 20,
+                                },
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+            elif event.get("type") == "tool_request":
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "type": "tool_response",
+                            "payload": {
+                                "success": True,
+                                "output": "done",
+                                "error": "",
+                                "duration_ms": 0.0,
+                                "metadata": {},
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+            elif event.get("type") == "trajectory_event":
+                inner = event.get("event") or {}
+                if inner.get("type") == "token_usage_observation":
+                    obs_events.append(inner)
+            elif event.get("type") == "final":
+                final_result = event.get("result")
+                break
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    assert final_result is not None
+    assert len(obs_events) == 1
+    ev = obs_events[0]
+    assert ev["schema"] == "legacy_bridge_inclusive_input"
+    assert ev["status"] == "invalid"
+    assert "cache_exceeds_input" in ev["diagnostics"]
+    assert "prompt_tokens" not in ev
+    assert "cumulative_prompt_tokens" not in ev
+    assert "cached_tokens" not in ev
+    assert "cumulative_cached_tokens" not in ev
+    assert ev["completion_tokens"] == 20
+    assert ev["usage"] == {"output": 20}
+    assert final_result["token_usage"] == {"output": 20}

@@ -214,7 +214,7 @@ def test_default_off_byte_identical_to_baseline(worker_binary, monkeypatch, tmp_
     payload = json.dumps({'requests': observed, 'trajectory': result.trajectory,
                           'tools': result.tool_calls}, sort_keys=True, ensure_ascii=False)
     digest = hashlib.sha256(payload.encode()).hexdigest()
-    assert digest == '34f651a4660632aefb47d530da62fb92fcf35d6b3a699a668dcdceac1e9cdf7c', digest
+    assert digest == 'e4fa81adba6dae18b3564b5f05f0614b75413f8de74b6c4e4f26c14c123e47a7', digest
     assert not list(tmp_path.glob('tool-results*'))
     assert dispatches == [('irreversible', key) for key in results]
 
@@ -560,7 +560,7 @@ def test_bootstrap_prompts_default_off_baseline_and_enabled_capture(
         payload = json.dumps({'requests': observed, 'trajectory': result.trajectory,
                               'tools': result.tool_calls}, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(payload.encode()).hexdigest()
-        assert digest == '78bf8d58b80ba29160c17bdaed4aef405b2d9e70bb86e9e62f7809ddba4aad93', digest
+        assert digest == '647193a45622732bf81550c16637e9a6b6774e42f09285fbc79cfee9d3904a24', digest
         assert not (tmp_path / 'tool-results').exists()
 
 

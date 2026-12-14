@@ -1010,7 +1010,7 @@ impl WorkerState {
             let raw_anthropic = usage.get("prompt_tokens").is_none()
                 && usage.get("input_tokens").is_some()
                 && usage.get("cache_read_input_tokens").is_some();
-            let raw_input_opt = if raw_anthropic {
+            let mut raw_input_opt = if raw_anthropic {
                 None
             } else {
                 counts.get("input").copied()
@@ -1031,6 +1031,12 @@ impl WorkerState {
                 }
                 (Some(input), Some(cache)) if cache <= input => {
                     counts.insert("input".into(), input - cache);
+                }
+                (Some(_input), Some(_cache)) => {
+                    counts.remove("input");
+                    counts.remove("cache");
+                    raw_input_opt = None;
+                    diagnostics.push("cache_exceeds_input".into());
                 }
                 _ => {
                     counts.remove("input");
@@ -1068,20 +1074,37 @@ impl WorkerState {
                 || reason.contains("invalid_or_conflicting_input")
                 || reason.contains("invalid_cache_creation_or_input_total")
         });
+        let invalid_cache = diagnostics.iter().any(|reason| {
+            reason.contains("invalid_cache")
+                || reason.contains("conflicting_cache")
+                || reason.contains("cache_exceeds_input")
+                || reason.contains("invalid_or_conflicting_cache")
+        });
+        let invalid_output = diagnostics.iter().any(|reason| {
+            reason.contains("invalid_output")
+                || reason.contains("conflicting_output")
+                || reason.contains("invalid_or_conflicting_output")
+        });
         let prompt_tokens = match (counts.get("input").copied(), counts.get("cache").copied()) {
             (Some(input), Some(cache)) => input.checked_add(cache),
             _ if !invalid_input => valid_nonneg(details.get("prompt_tokens"))
                 .or(legacy_inclusive_prompt),
             _ => None,
         };
-        let cached_tokens = counts
-            .get("cache")
-            .copied()
-            .or_else(|| valid_nonneg(details.get("cached_tokens")));
-        let completion_tokens = counts
-            .get("output")
-            .copied()
-            .or_else(|| valid_nonneg(details.get("completion_tokens")));
+        let cached_tokens = counts.get("cache").copied().or_else(|| {
+            if !invalid_cache {
+                valid_nonneg(details.get("cached_tokens"))
+            } else {
+                None
+            }
+        });
+        let completion_tokens = counts.get("output").copied().or_else(|| {
+            if !invalid_output {
+                valid_nonneg(details.get("completion_tokens"))
+            } else {
+                None
+            }
+        });
         let reasoning_tokens = valid_nonneg(details.get("reasoning_tokens"))
             .or_else(|| valid_nonneg(usage.get("reasoning_tokens")))
             .or_else(|| {
@@ -28453,6 +28476,13 @@ fn has_shell_file_redirection(command: &str) -> bool {
                 i += 1;
                 continue;
             }
+            if ch == '#'
+                && (i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(bytes[i - 1], b';' | b'|' | b'&' | b'(' | b')'))
+            {
+                break;
+            }
             if ch == '<' && i + 1 < bytes.len() && bytes[i + 1] == b'<' {
                 if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
                     i += 3;
@@ -28502,20 +28532,18 @@ fn has_shell_file_redirection(command: &str) -> bool {
             }
             if ch == '>' {
                 let mut j = i + 1;
+                let mut is_amp_redirect = false;
                 if j < bytes.len() && matches!(bytes[j], b'>' | b'|') {
+                    j += 1;
+                } else if j < bytes.len() && bytes[j] == b'&' {
+                    is_amp_redirect = true;
                     j += 1;
                 }
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
-                if j < bytes.len() && bytes[j] == b'&' {
-                    // Descriptor duplication/close such as 2>&1, 1>&2, >&-
-                    if j + 1 < bytes.len()
-                        && (bytes[j + 1].is_ascii_digit() || bytes[j + 1] == b'-')
-                    {
-                        i = j + 2;
-                        continue;
-                    }
+                if j < bytes.len() && bytes[j] == b'#' {
+                    break;
                 }
                 let start = j;
                 while j < bytes.len()
@@ -28524,8 +28552,21 @@ fn has_shell_file_redirection(command: &str) -> bool {
                 {
                     j += 1;
                 }
-                let target = line[start..j]
-                    .trim_matches(|c| c == '\'' || c == '"');
+                let raw_target = &line[start..j];
+                if is_amp_redirect
+                    && (raw_target == "-"
+                        || (!raw_target.is_empty()
+                            && raw_target.bytes().all(|b| b.is_ascii_digit()))
+                        || (raw_target.len() > 1
+                            && raw_target.ends_with('-')
+                            && raw_target[..raw_target.len() - 1]
+                                .bytes()
+                                .all(|b| b.is_ascii_digit())))
+                {
+                    i = j;
+                    continue;
+                }
+                let target = raw_target.trim_matches(|c| c == '\'' || c == '"');
                 if target.is_empty()
                     || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr")
                 {
@@ -44110,6 +44151,98 @@ PY";
         assert!(command_likely_mutates_workspace(
             "echo line >> /app/output.log"
         ));
+    }
+
+    #[test]
+    fn shell_redirection_handles_amp_redirect_and_unquoted_comments() {
+        // Bash >&file / >& file mutations must be detected.
+        assert!(has_shell_file_redirection("cmd >& /app/out.log"));
+        assert!(has_shell_file_redirection("cmd >&/app/out.log"));
+        assert!(has_shell_file_redirection("echo foo#bar > /tmp/out"));
+        assert!(has_shell_file_redirection("echo \\# > /tmp/out"));
+        assert!(has_shell_file_redirection("echo \"a # b\" > /tmp/out"));
+        assert!(has_shell_file_redirection("echo 'a # b' > /tmp/out"));
+        assert!(has_shell_file_redirection("echo hi > /tmp/out#1"));
+        assert!(has_shell_file_redirection("cmd >& /app/123.log"));
+        assert!(command_likely_mutates_workspace("cmd >& /app/out.log"));
+        assert!(command_likely_mutates_workspace("cmd >&/app/out.log"));
+
+        // Descriptor dup/close and null/std device targets remain non-mutating.
+        assert!(!has_shell_file_redirection("cmd 2>&1"));
+        assert!(!has_shell_file_redirection("cmd >&2"));
+        assert!(!has_shell_file_redirection("cmd >&-"));
+        assert!(!has_shell_file_redirection("cmd 2>&-"));
+        assert!(!has_shell_file_redirection("cmd 3>&4-"));
+        assert!(!has_shell_file_redirection("cmd >& /dev/null"));
+        assert!(!has_shell_file_redirection("cmd >&/dev/null"));
+        assert!(!has_shell_file_redirection("cmd >& /dev/stderr"));
+        assert!(!has_shell_file_redirection("cmd >& # trailing comment"));
+
+        // Unquoted shell # comments must not trigger false-positive redirections.
+        assert!(!has_shell_file_redirection("ls -la # inspect A -> B"));
+        assert!(!has_shell_file_redirection("# check count > 0\ngit status"));
+        assert!(!has_shell_file_redirection("ls -la;# note > /tmp/fake"));
+        assert!(!has_shell_file_redirection("ls |# note > /tmp/fake"));
+        assert!(!has_shell_file_redirection("ls &# note > /tmp/fake"));
+        assert!(!has_shell_file_redirection("(# note > /tmp/fake\nls)"));
+        assert!(!command_likely_mutates_workspace("ls -la # inspect A -> B"));
+        assert!(!command_likely_mutates_workspace(
+            "# check count > 0\ngit status"
+        ));
+    }
+
+    #[test]
+    fn accumulate_usage_rejects_legacy_cache_exceeds_input_and_gates_invalid_details() {
+        // Legacy (!canonical) path with cache > input must emit None for prompt/cached tokens
+        // even when details supplies numeric values.
+        let mut legacy_state = worker_state_for_unit_tests();
+        legacy_state.turn_count = 1;
+        legacy_state.accumulate_usage_with_details(
+            &json!({"prompt_tokens": 100, "cache_read_input_tokens": 150, "completion_tokens": 20}),
+            &Value::Null,
+            &json!({"prompt_tokens": 100, "cached_tokens": 150, "completion_tokens": 20}),
+        );
+        let legacy_ev = latest_event(&legacy_state, "token_usage_observation").clone();
+        assert_eq!(legacy_ev["status"], json!("invalid"));
+        assert_eq!(legacy_ev["usage"], json!({"output": 20}));
+        assert!(legacy_ev.get("prompt_tokens").is_none());
+        assert!(legacy_ev.get("cumulative_prompt_tokens").is_none());
+        assert!(legacy_ev.get("cached_tokens").is_none());
+        assert!(legacy_ev.get("cumulative_cached_tokens").is_none());
+        assert_eq!(legacy_ev["completion_tokens"], json!(20));
+        assert!(legacy_ev["diagnostics"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "cache_exceeds_input")));
+
+        // Canonical path with invalid_cache must not fall back to details.cached_tokens.
+        let mut bad_cache_state = worker_state_for_unit_tests();
+        bad_cache_state.turn_count = 1;
+        bad_cache_state.accumulate_usage_with_details(
+            &json!({"output": 25}),
+            &json!({"schema": "worker_usage_v1_exclusive_input", "status": "invalid", "diagnostics": ["invalid_cache"]}),
+            &json!({"prompt_tokens": 500, "cached_tokens": 400, "completion_tokens": 25}),
+        );
+        let bad_cache_ev = latest_event(&bad_cache_state, "token_usage_observation").clone();
+        assert_eq!(bad_cache_ev["status"], json!("invalid"));
+        assert_eq!(bad_cache_ev["prompt_tokens"], json!(500));
+        assert!(bad_cache_ev.get("cached_tokens").is_none());
+        assert!(bad_cache_ev.get("cumulative_cached_tokens").is_none());
+        assert_eq!(bad_cache_ev["completion_tokens"], json!(25));
+
+        // Canonical path with invalid_output must not fall back to details.completion_tokens.
+        let mut bad_output_state = worker_state_for_unit_tests();
+        bad_output_state.turn_count = 1;
+        bad_output_state.accumulate_usage_with_details(
+            &json!({"input": 100, "cache": 400}),
+            &json!({"schema": "worker_usage_v1_exclusive_input", "status": "invalid", "diagnostics": ["invalid_output"]}),
+            &json!({"prompt_tokens": 500, "cached_tokens": 400, "completion_tokens": 99}),
+        );
+        let bad_output_ev = latest_event(&bad_output_state, "token_usage_observation").clone();
+        assert_eq!(bad_output_ev["status"], json!("invalid"));
+        assert_eq!(bad_output_ev["prompt_tokens"], json!(500));
+        assert_eq!(bad_output_ev["cached_tokens"], json!(400));
+        assert!(bad_output_ev.get("completion_tokens").is_none());
+        assert!(bad_output_ev.get("cumulative_completion_tokens").is_none());
     }
 
     #[test]

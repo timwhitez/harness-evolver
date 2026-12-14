@@ -17,7 +17,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, RLock
 from typing import Any, Callable
 
 import litellm
@@ -84,6 +84,7 @@ class HLAgent:
         repr=False,
     )
     _process_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _live_state_lock: RLock = field(default_factory=RLock, init=False, repr=False)
     _run_cancellation: Event | None = field(default=None, init=False, repr=False)
 
     # Policy knobs forwarded to the Rust core. They remain configurable from
@@ -178,11 +179,15 @@ class HLAgent:
                     "error": str(exc),
                 }
             )
+            with self._live_state_lock:
+                live_usage, live_obs = self.snapshot_live_usage_state()
+                turn_count = self.turn_count
+                tool_calls = list(self.tool_call_history)
+                trajectory = list(self.trajectory)
             error_metadata: dict[str, Any] = {
                 "rust_worker_core_error": True,
-                **worker_metrics_metadata(self.turn_count, "partial"),
+                **worker_metrics_metadata(turn_count, "partial"),
             }
-            live_obs = self.live_token_usage_observation()
             if live_obs is not None:
                 error_metadata["token_usage_observation"] = live_obs
             return TrialResult(
@@ -196,11 +201,11 @@ class HLAgent:
                 verifier_output=(
                     "Rust Worker core failed before reliable Harbor verification."
                 ),
-                tool_calls=self.tool_call_history,
-                turn_count=self.turn_count,
-                trajectory=self.trajectory,
+                tool_calls=tool_calls,
+                turn_count=turn_count,
+                trajectory=trajectory,
                 model_used=self._model_name(),
-                token_usage=dict(self.token_usage),
+                token_usage=live_usage,
                 error_log=[f"Rust Worker core failed: {exc}"],
                 metadata=error_metadata,
             )
@@ -249,14 +254,15 @@ class HLAgent:
         task_instruction: str,
         task_context: dict[str, Any],
     ) -> None:
-        self.turn_count = 0
-        self._model_requests_observed = True
-        self.messages = []
-        self.tool_call_history = []
-        self.trajectory = []
-        self.token_usage = {}
-        self._live_usage_observations = []
-        self.completion_blockers = []
+        with self._live_state_lock:
+            self.turn_count = 0
+            self._model_requests_observed = True
+            self.messages = []
+            self.tool_call_history = []
+            self.trajectory = []
+            self.token_usage = {}
+            self._live_usage_observations = []
+            self.completion_blockers = []
         self._prepare_task_todo_store(task_context)
         self._configure_goal_tool(task_context)
 
@@ -681,28 +687,33 @@ class HLAgent:
         payload: dict[str, Any],
         task_context: dict[str, Any],
     ) -> TrialResult:
-        self.messages = list(payload.get("messages") or self.messages)
-        turn_count = (valid_turn_count(payload["turn_count"]) if "turn_count" in payload
-                      else self.turn_count if self._model_requests_observed else None)
-        if turn_count is not None:
-            self.turn_count = turn_count
-        if "tool_calls" in payload:
-            self.tool_call_history = list(payload.get("tool_calls") or [])
-        if "trajectory" in payload:
-            self.trajectory = list(payload.get("trajectory") or [])
-        self.token_usage = {
-            str(key): int(value)
-            for key, value in dict(payload.get("token_usage") or {}).items()
-            if isinstance(value, int)
-        }
-        self.completion_blockers = [
-            str(item)
-            for item in list(payload.get("error_log") or [])
-            if isinstance(item, str)
-        ]
+        with self._live_state_lock:
+            self.messages = list(payload.get("messages") or self.messages)
+            turn_count = (valid_turn_count(payload["turn_count"]) if "turn_count" in payload
+                          else self.turn_count if self._model_requests_observed else None)
+            if turn_count is not None:
+                self.turn_count = turn_count
+            if "tool_calls" in payload:
+                self.tool_call_history = list(payload.get("tool_calls") or [])
+            if "trajectory" in payload:
+                self.trajectory = list(payload.get("trajectory") or [])
+            self.token_usage = {
+                str(key): int(value)
+                for key, value in dict(payload.get("token_usage") or {}).items()
+                if isinstance(value, int) and not isinstance(value, bool)
+            }
+            observations = [event for event in self.trajectory
+                            if event.get("type") == "token_usage_observation"]
+            self._live_usage_observations = list(observations)
+            self.completion_blockers = [
+                str(item)
+                for item in list(payload.get("error_log") or [])
+                if isinstance(item, str)
+            ]
+            token_usage_snapshot = dict(self.token_usage)
+            tool_calls_snapshot = list(self.tool_call_history)
+            trajectory_snapshot = list(self.trajectory)
         status = self._trial_status(payload.get("status"))
-        observations = [event for event in self.trajectory
-                        if event.get("type") == "token_usage_observation"]
         metadata = dict(payload.get("metadata") or {})
         native_metrics = payload.get("worker_metrics_schema") == "worker_metrics_v1"
         metadata.update(worker_metrics_metadata(turn_count,
@@ -711,7 +722,7 @@ class HLAgent:
             "worker_metrics_v1" if native_metrics else "legacy"))
         metadata["token_usage_observation"] = summarize_usage_observations(
             observations,
-            self.token_usage,
+            token_usage_snapshot,
         )
         return TrialResult(
             trial_id=payload.get("trial_id") or task_context.get("task_id", "unknown"),
@@ -722,11 +733,11 @@ class HLAgent:
             score=float(payload.get("score") or 0.0),
             verified=bool(payload.get("verified", False)),
             verifier_output=str(payload.get("verifier_output") or ""),
-            tool_calls=self.tool_call_history,
+            tool_calls=tool_calls_snapshot,
             turn_count=turn_count,
-            trajectory=self.trajectory,
+            trajectory=trajectory_snapshot,
             model_used=str(payload.get("model_used") or self._model_name()),
-            token_usage=self.token_usage,
+            token_usage=token_usage_snapshot,
             error_log=[
                 str(item)
                 for item in list(payload.get("error_log") or [])
@@ -880,40 +891,54 @@ class HLAgent:
                 return str(provider_fields["reasoning_content"])
         return None
 
+    def snapshot_live_usage_state(self) -> tuple[dict[str, int], dict[str, Any] | None]:
+        """Atomically snapshot live cumulative token_usage and its observation summary."""
+        with self._live_state_lock:
+            usage = dict(self.token_usage)
+            if not self._live_usage_observations:
+                return usage, None
+            obs = summarize_usage_observations(
+                list(self._live_usage_observations),
+                usage,
+            )
+            return usage, obs
+
     def live_token_usage_observation(self) -> dict[str, Any] | None:
         """Return the live v1 usage observation summary for completed LLM calls."""
-        if not self._live_usage_observations:
-            return None
-        return summarize_usage_observations(
-            list(self._live_usage_observations),
-            dict(self.token_usage),
-        )
+        return self.snapshot_live_usage_state()[1]
 
     def _append_trajectory(self, event: dict[str, Any]) -> None:
         """Record one trajectory event and opportunistically persist it live."""
-        self.trajectory.append(event)
-        if event.get("type") == "token_usage_observation":
-            self._live_usage_observations.append(event)
-            cum_usage = event.get("cumulative_usage")
-            if isinstance(cum_usage, dict):
-                self.token_usage = {
-                    str(key): value
-                    for key, value in cum_usage.items()
-                    if key in {"input", "cache", "output"}
-                    and type(value) is int
-                    and 0 <= value <= 2**63 - 1
-                }
-        if event.get("type") in {"tool_call", "completion_verification", "entrypoint_scan"} \
-                and {"tool", "args", "success"} <= event.keys():
-            outcome = {key: value for key, value in event.items() if key != "type"}
-            outcome["output"] = _truncate(str(outcome.get("output") or ""), 2000)
-            self.tool_call_history.append(outcome)
-        if self.trajectory_event_sink is None:
-            return
-        try:
-            self.trajectory_event_sink(event)
-        except Exception:
-            return
+        # Lock order: always acquire _live_state_lock before trajectory_event_sink
+        # (which acquires adapter._trajectory_lock) so cancellation snapshots see
+        # consistent token_usage, _live_usage_observations, and _live_events.
+        with self._live_state_lock:
+            self.trajectory.append(event)
+            if event.get("type") == "token_usage_observation":
+                self._live_usage_observations.append(event)
+                cum_usage = event.get("cumulative_usage")
+                if isinstance(cum_usage, dict):
+                    self.token_usage = {
+                        str(key): value
+                        for key, value in cum_usage.items()
+                        if key in {"input", "cache", "output"}
+                        and type(value) is int
+                        and 0 <= value <= 2**63 - 1
+                    }
+                else:
+                    for unknown_key in event.get("unknown_fields") or ():
+                        self.token_usage.pop(str(unknown_key), None)
+            if event.get("type") in {"tool_call", "completion_verification", "entrypoint_scan"} \
+                    and {"tool", "args", "success"} <= event.keys():
+                outcome = {key: value for key, value in event.items() if key != "type"}
+                outcome["output"] = _truncate(str(outcome.get("output") or ""), 2000)
+                self.tool_call_history.append(outcome)
+            if self.trajectory_event_sink is None:
+                return
+            try:
+                self.trajectory_event_sink(event)
+            except Exception:
+                return
 
     def _usage_value(self, usage: Any, key: str) -> int | None:
         if isinstance(usage, dict):
