@@ -2451,8 +2451,21 @@ def test_parent_terminate_process_tree_exceeds_harbor_budget_and_reaps_nested_gr
             return -signal.SIGKILL
 
     recorded_signals: list[tuple[int, int]] = []
+    probed_pgids: list[int] = []
+    killed_pgids: set[int] = set()
+
+    def _fake_killpg(pid: int, sig: int) -> None:
+        if sig == 0:
+            probed_pgids.append(pid)
+            if pid in killed_pgids:
+                raise ProcessLookupError
+            return
+        recorded_signals.append((pid, sig))
+        if sig == signal.SIGKILL:
+            killed_pgids.add(pid)
+
     with monkeypatch.context() as mp:
-        mp.setattr(os, "killpg", lambda pid, sig: recorded_signals.append((pid, sig)))
+        mp.setattr(os, "killpg", _fake_killpg)
 
         harbor_proc = _DummyProc(1001)
         HarborRunner()._terminate_process_tree(harbor_proc)  # type: ignore[arg-type]
@@ -2462,6 +2475,8 @@ def test_parent_terminate_process_tree_exceeds_harbor_budget_and_reaps_nested_gr
 
         codex_proc = _DummyProc(1003)
         CodexUpdateEngine._terminate_process_tree(codex_proc)  # type: ignore[arg-type]
+
+    assert probed_pgids == [1001, 1002, 1003]
 
     assert len(harbor_proc.waits) == 2
     assert all(isinstance(t, (int, float)) and t > 0 for t in harbor_proc.waits)
@@ -2577,5 +2592,327 @@ def test_parent_terminate_process_tree_exceeds_harbor_budget_and_reaps_nested_gr
                     os.killpg(gc_pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression tests for deploy review round 5 finding (#45-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("label", ["codex_update", "run_campaign"])
+def test_terminate_process_tree_waits_for_shell_child_sigterm_cleanup(tmp_path, label):
+    """Finding #45-1: shell=True leader exit on SIGTERM must not return while child is still cleaning up."""
+    import shlex
+    import time
+
+    from meta.codex_update import CodexUpdateEngine
+
+    terminator = (
+        CodexUpdateEngine._terminate_process_tree
+        if label == "codex_update"
+        else run_campaign._terminate_process_tree
+    )
+    pid_file = tmp_path / f"{label}_child.pid"
+    done_marker = tmp_path / f"{label}_child.done"
+    child_code = (
+        "import os, pathlib, signal, sys, time\n"
+        "def _on_term(signum, frame):\n"
+        "    time.sleep(0.3)\n"
+        "    pathlib.Path(sys.argv[2]).write_text('clean_exit\\n')\n"
+        "    os._exit(0)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getpgrp()}\\n')\n"
+        "time.sleep(60)\n"
+    )
+    # Trailing `; rc=$?; exit $rc` guarantees /bin/sh (dash or bash) stays the
+    # process-group leader and forks python as a child in the same pgrp.
+    shell_cmd = (
+        f"{shlex.quote(sys.executable)} -c {shlex.quote(child_code)} "
+        f"{shlex.quote(str(pid_file))} {shlex.quote(str(done_marker))}; rc=$?; exit $rc"
+    )
+    proc = subprocess.Popen(
+        shell_cmd,
+        shell=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not pid_file.exists():
+            time.sleep(0.02)
+        assert pid_file.exists(), f"{label}: shell child did not start"
+        child_pid, child_pgid = map(int, pid_file.read_text().split())
+        assert child_pgid == proc.pid
+        assert child_pid != proc.pid
+
+        started = time.monotonic()
+        terminator(proc)
+        elapsed = time.monotonic() - started
+
+        assert elapsed >= 0.25, (
+            f"{label}: returned in {elapsed:.4f}s before child completed 0.3s SIGTERM cleanup"
+        )
+        assert elapsed < 5.0, f"{label}: waited unexpectedly long ({elapsed:.2f}s)"
+        assert done_marker.exists(), f"{label}: child did not finish clean SIGTERM handler"
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
+        assert proc.stdout is not None and proc.stdout.closed is True
+        assert proc.stderr is not None and proc.stderr.closed is True
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize("label", ["codex_update", "run_campaign"])
+def test_terminate_process_tree_escalates_to_sigkill_for_sigign_shell_child(
+    monkeypatch, tmp_path, label
+):
+    """Finding #45-1: shell=True leader exit on SIGTERM must escalate to SIGKILL for SIG_IGN pgrp children."""
+    import shlex
+    import time
+
+    from meta.codex_update import CodexUpdateEngine
+
+    if label == "codex_update":
+        monkeypatch.setattr(CodexUpdateEngine, "_PROCESS_TREE_TERM_GRACE_SECONDS", 0.4)
+        terminator = CodexUpdateEngine._terminate_process_tree
+    else:
+        monkeypatch.setattr(run_campaign, "_PROCESS_TREE_TERM_GRACE_SECONDS", 0.4)
+        terminator = run_campaign._terminate_process_tree
+
+    pid_file = tmp_path / f"{label}_sigign.pid"
+    child_code = (
+        "import os, pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getpgrp()}\\n')\n"
+        "time.sleep(60)\n"
+    )
+    shell_cmd = (
+        f"{shlex.quote(sys.executable)} -c {shlex.quote(child_code)} "
+        f"{shlex.quote(str(pid_file))}; rc=$?; exit $rc"
+    )
+    proc = subprocess.Popen(
+        shell_cmd,
+        shell=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not pid_file.exists():
+            time.sleep(0.02)
+        assert pid_file.exists(), f"{label}: SIG_IGN shell child did not start"
+        child_pid, child_pgid = map(int, pid_file.read_text().split())
+        assert child_pgid == proc.pid
+        assert child_pid != proc.pid
+
+        started = time.monotonic()
+        terminator(proc)
+        elapsed = time.monotonic() - started
+
+        assert elapsed >= 0.35, (
+            f"{label}: returned too early ({elapsed:.4f}s) before 0.4s grace escalation"
+        )
+        assert elapsed < 3.0, f"{label}: SIGKILL escalation took too long ({elapsed:.2f}s)"
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
+        assert proc.stdout is not None and proc.stdout.closed is True
+        assert proc.stderr is not None and proc.stderr.closed is True
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_harbor_terminate_active_processes_sigkills_sigign_grandchild_and_unblocks_communicate(
+    monkeypatch, tmp_path
+):
+    """Finding #45-1: HarborRunner.terminate_active_processes SIGKILLs SIG_IGN pgrp grandchildren and unblocks communicate()."""
+    import threading
+    import time
+
+    from bench.harbor import HarborCancelledError, HarborRunner
+
+    monkeypatch.setattr(HarborRunner, "_PROCESS_TREE_TERM_GRACE_SECONDS", 0.4)
+    runner = HarborRunner()
+
+    gc_code = (
+        "import os, pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getpgrp()}\\n')\n"
+        "time.sleep(60)\n"
+    )
+    # Worker 1: leader sleeps 60s (exits in ~1ms on SIGTERM) while same-pgrp grandchild
+    # holds stdout open and ignores SIGTERM.
+    leader_sleep_code = (
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[2], sys.argv[1]])\n"
+        "time.sleep(60)\n"
+    )
+    # Worker 2: leader exits immediately (becomes zombie while communicate() stays blocked
+    # on stdout) while same-pgrp grandchild holds stdout open and ignores SIGTERM.
+    leader_exit_code = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[2], sys.argv[1]])\n"
+    )
+
+    pid_files = [tmp_path / "gc_1.pid", tmp_path / "gc_2.pid"]
+    leader_codes = [leader_sleep_code, leader_exit_code]
+    results: list[list[BaseException]] = [[], []]
+    threads: list[threading.Thread] = []
+    gc_pids: list[int] = []
+    gc_pgids: list[int] = []
+
+    def _worker(idx: int, code: str, pid_file: Path) -> None:
+        try:
+            runner._run_command([sys.executable, "-c", code, str(pid_file), gc_code])
+        except BaseException as exc:  # noqa: BLE001
+            results[idx].append(exc)
+
+    try:
+        for idx, (code, pf) in enumerate(zip(leader_codes, pid_files)):
+            th = threading.Thread(target=_worker, args=(idx, code, pf), daemon=True)
+            th.start()
+            threads.append(th)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not all(pf.exists() for pf in pid_files):
+            time.sleep(0.02)
+        assert all(pf.exists() for pf in pid_files), "grandchildren did not start"
+        for pf in pid_files:
+            pid, pgid = map(int, pf.read_text().split())
+            gc_pids.append(pid)
+            gc_pgids.append(pgid)
+
+        # Give Worker 2's leader a brief moment to become a zombie before cancellation.
+        time.sleep(0.1)
+        assert all(th.is_alive() for th in threads), "workers should still be blocked in communicate()"
+
+        started = time.monotonic()
+        terminated = runner.terminate_active_processes()
+        elapsed = time.monotonic() - started
+
+        assert terminated == 2
+        assert elapsed >= 0.35, f"returned too early ({elapsed:.4f}s) before 0.4s grace escalation"
+        assert elapsed < 3.0, f"concurrent -j 2 termination took too long ({elapsed:.2f}s)"
+
+        for gc_pid, gc_pgid in zip(gc_pids, gc_pgids):
+            with pytest.raises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+            with pytest.raises(ProcessLookupError):
+                os.killpg(gc_pgid, 0)
+
+        for th in threads:
+            th.join(timeout=3.0)
+            assert not th.is_alive(), "worker thread deadlocked in process.communicate()"
+
+        for idx, bucket in enumerate(results):
+            assert len(bucket) == 1, f"worker {idx}: expected HarborCancelledError, got {bucket!r}"
+            assert isinstance(bucket[0], HarborCancelledError), (
+                f"worker {idx}: unexpected exception {bucket[0]!r}"
+            )
+        assert len(runner._active_processes) == 0
+    finally:
+        for gc_pgid in gc_pgids:
+            try:
+                os.killpg(gc_pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for gc_pid in gc_pids:
+            try:
+                os.kill(gc_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for th in threads:
+            th.join(timeout=2.0)
+
+
+def test_terminate_process_tree_handles_permission_error_gracefully(monkeypatch):
+    """Finding #45-1: PermissionError from os.killpg must not crash or hang any terminator."""
+    from bench.harbor import HarborRunner
+    from meta.codex_update import CodexUpdateEngine
+
+    class _Stream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _Proc:
+        def __init__(self, pid: int, *, timeout_first: bool = False) -> None:
+            self.pid = pid
+            self.args = ["dummy"]
+            self.returncode = None
+            self.stdout = _Stream()
+            self.stderr = _Stream()
+            self._timeout_first = timeout_first
+            self.wait_calls = 0
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self._timeout_first and self.wait_calls == 1:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            self.returncode = -15
+            return self.returncode
+
+    for mode in ("on_term", "on_probe", "on_kill"):
+        def _killpg(pid: int, sig: int, _mode: str = mode) -> None:
+            if _mode == "on_term" and sig == signal.SIGTERM:
+                raise PermissionError("EPERM on SIGTERM")
+            if _mode == "on_probe" and sig == 0:
+                raise PermissionError("EPERM on probe")
+            if _mode == "on_kill" and sig == signal.SIGKILL:
+                raise PermissionError("EPERM on SIGKILL")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "killpg", _killpg)
+            timeout_first = mode == "on_kill"
+
+            hp = _Proc(2001, timeout_first=timeout_first)
+            HarborRunner()._terminate_process_tree(hp)  # type: ignore[arg-type]
+
+            cp = _Proc(2002, timeout_first=timeout_first)
+            run_campaign._terminate_process_tree(cp)  # type: ignore[arg-type]
+            assert cp.stdout.closed is True
+            assert cp.stderr.closed is True
+
+            ep = _Proc(2003, timeout_first=timeout_first)
+            CodexUpdateEngine._terminate_process_tree(ep)  # type: ignore[arg-type]
+            assert ep.stdout.closed is True
+            assert ep.stderr.closed is True
+
 
 

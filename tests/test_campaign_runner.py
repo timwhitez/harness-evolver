@@ -9733,6 +9733,8 @@ def test_known_failed_baseline_snapshots_are_quarantined_before_retry(tmp_path):
 
 
 def test_run_regression_cleans_child_process_group_on_interrupt(monkeypatch):
+    import signal
+
     kill_calls = []
 
     class FakeProcess:
@@ -9748,13 +9750,20 @@ def test_run_regression_cleans_child_process_group_on_interrupt(monkeypatch):
         def wait(self, timeout):
             self.returncode = -15
 
+    proc = FakeProcess()
     monkeypatch.setattr(
         "scripts.run_campaign.subprocess.Popen",
-        lambda *args, **kwargs: FakeProcess(),
+        lambda *args, **kwargs: proc,
     )
+
+    def _fake_killpg(pid, sig):
+        kill_calls.append((pid, sig))
+        if sig == 0 and proc.returncode is not None:
+            raise ProcessLookupError
+
     monkeypatch.setattr(
         "scripts.run_campaign.os.killpg",
-        lambda pid, sig: kill_calls.append((pid, sig)),
+        _fake_killpg,
     )
 
     try:
@@ -9764,8 +9773,7 @@ def test_run_regression_cleans_child_process_group_on_interrupt(monkeypatch):
     else:
         raise AssertionError("_run_regression should re-raise KeyboardInterrupt")
 
-    assert kill_calls
-    assert kill_calls[0][0] == 12345
+    assert kill_calls == [(12345, signal.SIGTERM), (12345, 0)]
 
 
 def test_run_campaign_dry_run_selects_full_and_indexed_tasks(tmp_path):

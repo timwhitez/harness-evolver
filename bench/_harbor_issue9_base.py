@@ -21,7 +21,7 @@ import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 from bench.network_environment import (
@@ -763,8 +763,8 @@ class HarborRunner:
         if should_terminate:
             try:
                 self._terminate_process_tree(process)
-                self._close_process_streams(process)
             finally:
+                self._close_process_streams(process)
                 with self._active_processes_lock:
                     self._cancelled_processes.discard(id(process))
             raise HarborCancelledError("Harbor command cancelled during launch")
@@ -794,8 +794,10 @@ class HarborRunner:
         except HarborCancelledError:
             raise
         except BaseException:
-            self._terminate_process_tree(process)
-            self._close_process_streams(process)
+            try:
+                self._terminate_process_tree(process)
+            finally:
+                self._close_process_streams(process)
             raise
         finally:
             with self._active_processes_lock:
@@ -822,7 +824,11 @@ class HarborRunner:
             active = [
                 proc
                 for proc in self._active_processes
-                if getattr(proc, "poll", lambda: None)() is None
+                if (
+                    proc.returncode is None
+                    if hasattr(proc, "returncode")
+                    else getattr(proc, "poll", lambda: None)() is None
+                )
             ]
             self._cancelled_processes.update(id(proc) for proc in active)
         if not active:
@@ -849,26 +855,73 @@ class HarborRunner:
         with self._active_processes_lock:
             self._cancel_requested = False
 
+    _PROCESS_TREE_TERM_GRACE_SECONDS: ClassVar[float] = 10.0
+
     def _terminate_process_tree(self, process: subprocess.Popen[str]) -> None:
-        poll = getattr(process, "poll", None)
-        if callable(poll) and poll() is not None:
-            return
-        if os.name != "nt":
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=10)
+        if hasattr(process, "returncode"):
+            if process.returncode is not None:
                 return
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
         else:
+            poll = getattr(process, "poll", None)
+            if callable(poll) and poll() is not None:
+                return
+        if os.name != "nt":
+            pgid = process.pid
+            grace_timeout = self._PROCESS_TREE_TERM_GRACE_SECONDS
+            deadline = time.monotonic() + grace_timeout
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                return
+            leader_timed_out = False
+            try:
+                if grace_timeout == 10:
+                    process.wait(timeout=10)
+                else:
+                    process.wait(timeout=grace_timeout)
+            except subprocess.TimeoutExpired:
+                leader_timed_out = True
+            pgrp_alive = leader_timed_out
+            if not leader_timed_out:
+                while True:
+                    try:
+                        os.killpg(pgid, 0)
+                    except (ProcessLookupError, PermissionError):
+                        pgrp_alive = False
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        pgrp_alive = True
+                        break
+                    time.sleep(min(0.05, remaining))
+            if not pgrp_alive:
+                return
+            kill_missing_or_denied = False
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                kill_missing_or_denied = True
+            if leader_timed_out:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if kill_missing_or_denied:
+                return
+            kill_deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                remaining = kill_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+        else:
+            poll = getattr(process, "poll", None)
+            if callable(poll) and poll() is not None:
+                return
             process.kill()
             try:
                 process.wait(timeout=5)

@@ -5545,26 +5545,74 @@ def _run_regression(argv: list[str]) -> RegressionRunResult:
     )
 
 
+_PROCESS_TREE_TERM_GRACE_SECONDS: float = 20.0
+
+
 def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
     try:
-        if process.poll() is not None:
-            return
-        if os.name != "nt":
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=20)
+        if hasattr(process, "returncode"):
+            if process.returncode is not None:
                 return
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
         else:
+            poll = getattr(process, "poll", None)
+            if callable(poll) and poll() is not None:
+                return
+        if os.name != "nt":
+            pgid = process.pid
+            grace_timeout = _PROCESS_TREE_TERM_GRACE_SECONDS
+            deadline = time.monotonic() + grace_timeout
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                return
+            leader_timed_out = False
+            try:
+                if grace_timeout == 20:
+                    process.wait(timeout=20)
+                else:
+                    process.wait(timeout=grace_timeout)
+            except subprocess.TimeoutExpired:
+                leader_timed_out = True
+            pgrp_alive = leader_timed_out
+            if not leader_timed_out:
+                while True:
+                    try:
+                        os.killpg(pgid, 0)
+                    except (ProcessLookupError, PermissionError):
+                        pgrp_alive = False
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        pgrp_alive = True
+                        break
+                    time.sleep(min(0.05, remaining))
+            if not pgrp_alive:
+                return
+            kill_missing_or_denied = False
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                kill_missing_or_denied = True
+            if leader_timed_out:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if kill_missing_or_denied:
+                return
+            kill_deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                remaining = kill_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+        else:
+            if process.poll() is not None:
+                return
             process.kill()
             try:
                 process.wait(timeout=5)
