@@ -91,11 +91,29 @@ class HarborRunner(_base.HarborRunner):
                 raw_single = exact[0]
                 result.metadata.update(harbor_worker_metrics(raw_single))
                 result.turn_count = result.metadata["turn_count"]
+                single_trial_name = str(raw_single.get("trial_name") or job_path.name)
+                single_trial_dir = job_path / single_trial_name
+                single_trajectory = result.trajectory or self._load_trajectory(single_trial_dir)
                 if not result.token_usage:
                     recovered_usage = self._token_usage(raw_single)
                     if recovered_usage:
                         result.token_usage = recovered_usage
-                if "token_usage_observation" not in result.metadata:
+                recovered_artifact_obs: dict[str, Any] | None = None
+                if not result.token_usage and self._should_recover_token_usage(
+                    raw_single,
+                    result.metadata.get("token_usage_observation"),
+                ):
+                    art_usage, art_obs = self._recover_token_usage_from_artifacts(
+                        trial_dir=single_trial_dir,
+                        trajectory=single_trajectory,
+                    )
+                    if art_usage:
+                        result.token_usage = art_usage
+                    if art_obs is not None:
+                        recovered_artifact_obs = art_obs
+                if recovered_artifact_obs is not None:
+                    result.metadata["token_usage_observation"] = recovered_artifact_obs
+                elif "token_usage_observation" not in result.metadata:
                     obs = dict(self._token_usage_observation(raw_single))
                     if not result.token_usage and obs.get("status") == "complete":
                         obs = {
@@ -104,6 +122,11 @@ class HarborRunner(_base.HarborRunner):
                             "unknown_fields": ["input", "cache", "output"],
                         }
                     result.metadata["token_usage_observation"] = obs
+                if result.token_usage and not result.metadata.get("trial_metrics"):
+                    result.metadata["trial_metrics"] = self._trial_metrics(
+                        raw_single,
+                        result.token_usage,
+                    )
                 _, _, _, _, invalid_reward_reason = self._parse_harbor_verifier_result(
                     raw_single,
                     job_path,
@@ -252,6 +275,19 @@ class HarborRunner(_base.HarborRunner):
         trajectory = self._load_trajectory(trial_dir)
         artifacts = self._list_artifacts(trial_dir)
         token_usage = self._token_usage(raw_attempt)
+        token_usage_observation = self._token_usage_observation(raw_attempt)
+        if not token_usage and self._should_recover_token_usage(
+            raw_attempt,
+            token_usage_observation,
+        ):
+            recovered_usage, recovered_obs = self._recover_token_usage_from_artifacts(
+                trial_dir=trial_dir,
+                trajectory=trajectory,
+            )
+            if recovered_usage:
+                token_usage = recovered_usage
+            if recovered_obs is not None:
+                token_usage_observation = recovered_obs
         trial_metrics = self._trial_metrics(raw_attempt, token_usage)
 
         errors: list[str] = []
@@ -338,7 +374,7 @@ class HarborRunner(_base.HarborRunner):
             "timeout_phase": timeout_phase,
             "attempts_observed_for_task": 1,
             "trial_metrics": trial_metrics,
-            "token_usage_observation": self._token_usage_observation(raw_attempt),
+            "token_usage_observation": token_usage_observation,
             "normalized_from_subdirectory_result": True,
         }
         metadata.update(

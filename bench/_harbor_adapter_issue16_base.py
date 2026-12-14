@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import shlex
@@ -29,6 +30,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.agent.context import AgentContext
 
 from bench.agent import HLAgent
+from bench.usage import USAGE_SCHEMA, recover_usage_from_trajectory
 from bench.worker_metrics import valid_turn_count, worker_metrics_metadata
 from hl.types import TrialResult
 from harness.config import HarnessConfig, ReasoningConfig, RoleModelConfig
@@ -1693,6 +1695,7 @@ class HLWorkerHarborAgent(BaseAgent):
         self.previous_errors = previous_errors
         self._trajectory_lock = Lock()
         self._active_run_id: str | None = None
+        self._live_events: list[dict[str, Any]] = []
 
     @staticmethod
     def name() -> str:
@@ -1740,6 +1743,7 @@ class HLWorkerHarborAgent(BaseAgent):
         worker_task = asyncio.create_task(
             asyncio.to_thread(agent.run, instruction, task_context)
         )
+        atif_written = False
         try:
             # Cancellation must leave the underlying thread's result available
             # for a guarded late observation, without waiting for that thread.
@@ -1752,6 +1756,7 @@ class HLWorkerHarborAgent(BaseAgent):
                 pass
             try:
                 self._snapshot_cancelled_metrics(agent, context, run_id, task_context["task_id"])
+                atif_written = True
             except Exception:
                 # Metric persistence is best effort; keep the cancellation.
                 pass
@@ -1766,7 +1771,15 @@ class HLWorkerHarborAgent(BaseAgent):
                     return
             worker_task.add_done_callback(publish_late_result)
             raise
-        self._publish_worker_result(result, context, run_id)
+        else:
+            self._publish_worker_result(result, context, run_id)
+            atif_written = True
+        finally:
+            if not atif_written:
+                try:
+                    self._flush_live_atif_best_effort(agent, run_id)
+                except Exception:
+                    pass
 
     def _publish_worker_result(self, result: TrialResult, context: AgentContext, run_id: str,
                                *, partial: bool = False) -> None:
@@ -1774,13 +1787,15 @@ class HLWorkerHarborAgent(BaseAgent):
             if self._active_run_id != run_id:
                 return
             if partial:
-                previous = context.metadata
+                previous = context.metadata if isinstance(context.metadata, dict) else {}
                 count = result.turn_count if result.turn_count is not None \
                     else valid_turn_count(previous.get("turn_count"))
                 result_observation = result.metadata.get("worker_metrics_observation") or {}
                 observation = result_observation or \
                     previous.get("worker_metrics_observation", {})
                 schema = observation.get("schema", "legacy")
+                if not isinstance(context.metadata, dict):
+                    context.metadata = {}
                 context.metadata.update(worker_metrics_metadata(count,
                     "partial" if count is not None else "unknown", schema))
                 if result_observation.get("schema") == "worker_metrics_v1" \
@@ -1790,11 +1805,30 @@ class HLWorkerHarborAgent(BaseAgent):
                                        ("output", "n_output_tokens")):
                     if key in result.token_usage:
                         setattr(context, attribute, result.token_usage[key])
+                result_usage_obs = result.metadata.get("token_usage_observation")
+                if isinstance(result_usage_obs, dict):
+                    context.metadata["token_usage_observation"] = dict(result_usage_obs)
                 context.metadata.update(worker_status="cancelled", worker_verified=False)
                 self._append_metrics_snapshot(context, run_id, result.task_id)
+                atif_events = list(self._live_events) or list(result.trajectory)
+                self._write_atif_atomic_unlocked(
+                    result.tool_calls,
+                    atif_events,
+                    token_usage=dict(result.token_usage),
+                    token_usage_observation=(
+                        dict(result_usage_obs)
+                        if isinstance(result_usage_obs, dict)
+                        else context.metadata.get("token_usage_observation")
+                    ),
+                )
             else:
                 self._set_result_context(result, context)
-                self._write_trajectory_unlocked(result.tool_calls, result.trajectory)
+                self._write_trajectory_unlocked(
+                    result.tool_calls,
+                    result.trajectory,
+                    token_usage=dict(result.token_usage),
+                    token_usage_observation=result.metadata.get("token_usage_observation"),
+                )
 
     def _set_result_context(self, result: TrialResult, context: AgentContext) -> None:
         context.n_input_tokens = result.token_usage.get("input")
@@ -1822,6 +1856,8 @@ class HLWorkerHarborAgent(BaseAgent):
         observed = getattr(agent, "_model_requests_observed", False)
         count = valid_turn_count(getattr(agent, "turn_count", None)) if observed else None
         usage = dict(getattr(agent, "token_usage", {}) or {})
+        live_obs_getter = getattr(agent, "live_token_usage_observation", None)
+        live_usage_obs = live_obs_getter() if callable(live_obs_getter) else None
         history = getattr(agent, "tool_call_history", None)
         outcomes = list(history) if isinstance(history, list) else None
         with self._trajectory_lock:
@@ -1830,17 +1866,53 @@ class HLWorkerHarborAgent(BaseAgent):
             context.n_input_tokens = usage.get("input")
             context.n_cache_tokens = usage.get("cache")
             context.n_output_tokens = usage.get("output")
-            context.metadata = {
+            metadata: dict[str, Any] = {
                 "worker_status": "cancelled", "worker_verified": False,
                 **worker_metrics_metadata(count, "partial" if observed else "unknown",
                                           "worker_metrics_v1" if observed else "legacy"),
                 "tool_calls": len(outcomes) if outcomes is not None else None,
             }
+            if isinstance(live_usage_obs, dict):
+                metadata["token_usage_observation"] = dict(live_usage_obs)
+            context.metadata = metadata
             self._append_metrics_snapshot(context, run_id, task_id)
+            live_events = list(self._live_events)
+            if not live_events:
+                agent_traj = getattr(agent, "trajectory", None)
+                if isinstance(agent_traj, list):
+                    live_events = list(agent_traj)
+            self._write_atif_atomic_unlocked(
+                outcomes or [],
+                live_events,
+                token_usage=usage,
+                token_usage_observation=live_usage_obs,
+            )
+
+    def _flush_live_atif_best_effort(self, agent: HLAgent, run_id: str) -> None:
+        usage = dict(getattr(agent, "token_usage", {}) or {})
+        live_obs_getter = getattr(agent, "live_token_usage_observation", None)
+        live_usage_obs = live_obs_getter() if callable(live_obs_getter) else None
+        history = getattr(agent, "tool_call_history", None)
+        outcomes = list(history) if isinstance(history, list) else []
+        with self._trajectory_lock:
+            if self._active_run_id != run_id:
+                return
+            live_events = list(self._live_events)
+            if not live_events:
+                agent_traj = getattr(agent, "trajectory", None)
+                if isinstance(agent_traj, list):
+                    live_events = list(agent_traj)
+            self._write_atif_atomic_unlocked(
+                outcomes,
+                live_events,
+                token_usage=usage,
+                token_usage_observation=live_usage_obs,
+            )
 
     def _append_metrics_snapshot(self, context: AgentContext, run_id: str, task_id: str) -> None:
         event = {"type": "worker_metrics_snapshot", "run_id": run_id, "task_id": task_id,
                  **context.metadata}
+        self._live_events.append(event)
         with (self.logs_dir / "trajectory.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event) + "\n")
 
@@ -1932,12 +2004,26 @@ class HLWorkerHarborAgent(BaseAgent):
         self,
         tool_calls: list[dict[str, Any]],
         trajectory: list[dict[str, Any]],
+        *,
+        token_usage: dict[str, int] | None = None,
+        token_usage_observation: dict[str, Any] | None = None,
     ) -> None:
         with self._trajectory_lock:
-            self._write_trajectory_unlocked(tool_calls, trajectory)
+            self._write_trajectory_unlocked(
+                tool_calls,
+                trajectory,
+                token_usage=token_usage,
+                token_usage_observation=token_usage_observation,
+            )
 
-    def _write_trajectory_unlocked(self, tool_calls: list[dict[str, Any]],
-                                   trajectory: list[dict[str, Any]]) -> None:
+    def _write_trajectory_unlocked(
+        self,
+        tool_calls: list[dict[str, Any]],
+        trajectory: list[dict[str, Any]],
+        *,
+        token_usage: dict[str, int] | None = None,
+        token_usage_observation: dict[str, Any] | None = None,
+    ) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         events = trajectory or tool_calls
         path = self.logs_dir / "trajectory.jsonl"
@@ -1945,17 +2031,47 @@ class HLWorkerHarborAgent(BaseAgent):
             "\n".join(json.dumps(event) for event in events),
             encoding="utf-8",
         )
-        atif_document = self._build_atif_trajectory(tool_calls, trajectory)
-        atif_path = self.logs_dir / "trajectory.json"
-        atif_path.write_text(
-            json.dumps(atif_document, indent=2, ensure_ascii=False),
-            encoding="utf-8",
+        self._write_atif_atomic_unlocked(
+            tool_calls,
+            trajectory,
+            token_usage=token_usage,
+            token_usage_observation=token_usage_observation,
         )
+
+    def _write_atif_atomic_unlocked(
+        self,
+        tool_calls: list[dict[str, Any]],
+        trajectory: list[dict[str, Any]],
+        *,
+        token_usage: dict[str, int] | None = None,
+        token_usage_observation: dict[str, Any] | None = None,
+    ) -> None:
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        atif_document = self._build_atif_trajectory(
+            tool_calls,
+            trajectory,
+            token_usage=token_usage,
+            token_usage_observation=token_usage_observation,
+        )
+        atif_path = self.logs_dir / "trajectory.json"
+        tmp_path = self.logs_dir / f".trajectory.json.tmp.{uuid4().hex}"
+        try:
+            tmp_path.write_text(
+                json.dumps(atif_document, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, atif_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def _build_atif_trajectory(
         self,
         tool_calls: list[dict[str, Any]],
         trajectory: list[dict[str, Any]],
+        *,
+        token_usage: dict[str, int] | None = None,
+        token_usage_observation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build a complete standalone ATIF-v1.4 document from native Worker events."""
         raw_events = [
@@ -1974,6 +2090,64 @@ class HLWorkerHarborAgent(BaseAgent):
             or f"hl-worker-{uuid4().hex}"
         )
         steps: list[dict[str, Any]] = []
+
+        def _valid_nonneg_int(value: Any) -> int | None:
+            return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+        def _valid_nonneg_float(value: Any) -> float | None:
+            if isinstance(value, bool):
+                return None
+            if isinstance(value, (int, float)):
+                coerced = float(value)
+                if math.isfinite(coerced) and coerced >= 0.0:
+                    return coerced
+            return None
+
+        def _atif_metrics_from_mapping(source: dict[str, Any]) -> dict[str, Any] | None:
+            usage_map = source.get("usage") if isinstance(source.get("usage"), dict) else {}
+            excl_input = _valid_nonneg_int(usage_map.get("input"))
+            excl_cache = _valid_nonneg_int(usage_map.get("cache"))
+            excl_output = _valid_nonneg_int(usage_map.get("output"))
+
+            prompt_tokens = _valid_nonneg_int(source.get("prompt_tokens"))
+            if prompt_tokens is None and excl_input is not None and excl_cache is not None:
+                prompt_sum = excl_input + excl_cache
+                if prompt_sum <= 2**63 - 1:
+                    prompt_tokens = prompt_sum
+            cached_tokens = _valid_nonneg_int(source.get("cached_tokens"))
+            if cached_tokens is None:
+                cached_tokens = excl_cache
+            completion_tokens = _valid_nonneg_int(source.get("completion_tokens"))
+            if completion_tokens is None:
+                completion_tokens = excl_output
+            cost_usd = _valid_nonneg_float(source.get("cost_usd"))
+            reasoning_tokens = _valid_nonneg_int(source.get("reasoning_tokens"))
+            total_tokens = _valid_nonneg_int(source.get("total_tokens"))
+            if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
+                total_sum = prompt_tokens + completion_tokens
+                if total_sum <= 2**63 - 1:
+                    total_tokens = total_sum
+
+            metrics: dict[str, Any] = {}
+            if prompt_tokens is not None:
+                metrics["prompt_tokens"] = prompt_tokens
+            if completion_tokens is not None:
+                metrics["completion_tokens"] = completion_tokens
+            if cached_tokens is not None:
+                metrics["cached_tokens"] = cached_tokens
+            if cost_usd is not None:
+                metrics["cost_usd"] = cost_usd
+
+            extra_metrics: dict[str, Any] = {}
+            if excl_input is not None:
+                extra_metrics["uncached_input_tokens"] = excl_input
+            if reasoning_tokens is not None:
+                extra_metrics["reasoning_tokens"] = reasoning_tokens
+            if total_tokens is not None:
+                extra_metrics["total_tokens"] = total_tokens
+            if extra_metrics:
+                metrics["extra"] = extra_metrics
+            return metrics if metrics else None
 
         def _valid_iso_timestamp(value: Any) -> str | None:
             if not isinstance(value, str) or not value.strip():
@@ -2015,9 +2189,38 @@ class HLWorkerHarborAgent(BaseAgent):
                 parts.append("success" if event.get("success") else "failed")
             return "\n".join(parts) if parts else None
 
+        pending_turn_metrics: dict[int, list[dict[str, Any]]] = {}
+        pending_unturned_metrics: list[dict[str, Any]] = []
+        usage_obs_events: list[dict[str, Any]] = []
+
+        def _consume_agent_step_metrics(event: dict[str, Any]) -> dict[str, Any] | None:
+            turn = _valid_nonneg_int(event.get("turn"))
+            if turn is not None and pending_turn_metrics.get(turn):
+                return pending_turn_metrics[turn].pop(0)
+            if turn is None and pending_unturned_metrics:
+                return pending_unturned_metrics.pop(0)
+            direct_metrics = event.get("metrics")
+            if isinstance(direct_metrics, dict):
+                return _atif_metrics_from_mapping(direct_metrics)
+            if isinstance(event.get("usage"), dict) or any(
+                key in event for key in ("prompt_tokens", "completion_tokens", "cached_tokens")
+            ):
+                return _atif_metrics_from_mapping(event)
+            return None
+
         for idx, event in enumerate(raw_events):
             event_type = str(event.get("type") or "").strip().lower()
             ts = _valid_iso_timestamp(event.get("timestamp"))
+            if event_type == "token_usage_observation":
+                usage_obs_events.append(event)
+                step_metrics = _atif_metrics_from_mapping(event)
+                if step_metrics is not None:
+                    turn = _valid_nonneg_int(event.get("turn"))
+                    if turn is not None:
+                        pending_turn_metrics.setdefault(turn, []).append(step_metrics)
+                    else:
+                        pending_unturned_metrics.append(step_metrics)
+
             is_tool_event = (
                 event_type == "tool_call"
                 or (not event_type and ("tool" in event or "function_name" in event or "name" in event))
@@ -2061,10 +2264,13 @@ class HLWorkerHarborAgent(BaseAgent):
                             }
                         ]
                     }
+                attached_metrics = _consume_agent_step_metrics(event)
+                if attached_metrics is not None:
+                    step["metrics"] = attached_metrics
                 extra: dict[str, Any] = {"event_type": event_type or "tool_call"}
                 if "success" in event:
                     extra["success"] = bool(event.get("success"))
-                if isinstance(event.get("turn"), int):
+                if isinstance(event.get("turn"), int) and not isinstance(event.get("turn"), bool):
                     extra["turn"] = event["turn"]
                 step["extra"] = extra
                 steps.append(step)
@@ -2126,11 +2332,16 @@ class HLWorkerHarborAgent(BaseAgent):
                     "message": msg,
                     "extra": {"event_type": event_type},
                 }
+                if isinstance(event.get("turn"), int) and not isinstance(event.get("turn"), bool):
+                    step["extra"]["turn"] = event["turn"]
                 if ts is not None:
                     step["timestamp"] = ts
                 reasoning = event.get("reasoning_content") or event.get("reasoning")
                 if isinstance(reasoning, str) and reasoning:
                     step["reasoning_content"] = reasoning
+                attached_metrics = _consume_agent_step_metrics(event)
+                if attached_metrics is not None:
+                    step["metrics"] = attached_metrics
                 steps.append(step)
                 continue
 
@@ -2157,7 +2368,7 @@ class HLWorkerHarborAgent(BaseAgent):
                 or "event"
             )
             extra = {"event_type": event_type or "system_event"}
-            if isinstance(event.get("turn"), int):
+            if isinstance(event.get("turn"), int) and not isinstance(event.get("turn"), bool):
                 extra["turn"] = event["turn"]
             step = {
                 "step_id": step_id,
@@ -2179,16 +2390,189 @@ class HLWorkerHarborAgent(BaseAgent):
                 }
             )
 
+        final_metrics = self._build_atif_final_metrics(
+            steps=steps,
+            usage_obs_events=usage_obs_events,
+            token_usage=token_usage,
+            token_usage_observation=token_usage_observation,
+        )
+
         return {
             "schema_version": "ATIF-v1.4",
             "session_id": session_id,
             "agent": agent_info,
             "steps": steps,
+            "final_metrics": final_metrics,
         }
+
+    def _build_atif_final_metrics(
+        self,
+        *,
+        steps: list[dict[str, Any]],
+        usage_obs_events: list[dict[str, Any]],
+        token_usage: dict[str, int] | None = None,
+        token_usage_observation: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build ATIF-v1.4 FinalMetrics without fabricating unknown counters."""
+
+        def _valid_nonneg_int(value: Any) -> int | None:
+            return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+        def _valid_nonneg_float(value: Any) -> float | None:
+            if isinstance(value, bool):
+                return None
+            if isinstance(value, (int, float)):
+                coerced = float(value)
+                if math.isfinite(coerced) and coerced >= 0.0:
+                    return coerced
+            return None
+
+        recovered_usage, recovered_obs = recover_usage_from_trajectory(usage_obs_events)
+        explicit_usage = {
+            key: val
+            for key, val in (token_usage or {}).items()
+            if key in {"input", "cache", "output"} and _valid_nonneg_int(val) is not None
+        }
+        effective_usage = explicit_usage if explicit_usage else recovered_usage
+        effective_obs = (
+            dict(token_usage_observation)
+            if isinstance(token_usage_observation, dict)
+            else recovered_obs
+        )
+
+        total_prompt_tokens: int | None = None
+        total_cached_tokens: int | None = None
+        total_completion_tokens: int | None = None
+        total_cost_usd: float | None = None
+        reasoning_tokens_total: int | None = None
+        total_tokens_total: int | None = None
+        uncached_input_tokens: int | None = None
+
+        exclusive_schema = (
+            not isinstance(effective_obs, dict)
+            or effective_obs.get("schema") == USAGE_SCHEMA
+        )
+        if "input" in effective_usage and exclusive_schema:
+            uncached_input_tokens = effective_usage["input"]
+        if "cache" in effective_usage:
+            total_cached_tokens = effective_usage["cache"]
+        if "output" in effective_usage:
+            total_completion_tokens = effective_usage["output"]
+        if (
+            exclusive_schema
+            and uncached_input_tokens is not None
+            and total_cached_tokens is not None
+        ):
+            prompt_sum = uncached_input_tokens + total_cached_tokens
+            if prompt_sum <= 2**63 - 1:
+                total_prompt_tokens = prompt_sum
+        elif not exclusive_schema and "input" in effective_usage:
+            total_prompt_tokens = effective_usage["input"]
+
+        if usage_obs_events:
+            # Prefer exact cumulative raw counters across all calls when present.
+            last_obs = usage_obs_events[-1]
+            if total_prompt_tokens is None:
+                cum_prompt = _valid_nonneg_int(last_obs.get("cumulative_prompt_tokens"))
+                if cum_prompt is not None:
+                    total_prompt_tokens = cum_prompt
+                else:
+                    per_turn_prompts = [
+                        _valid_nonneg_int(e.get("prompt_tokens")) for e in usage_obs_events
+                    ]
+                    if all(v is not None for v in per_turn_prompts):
+                        prompt_sum = sum(v for v in per_turn_prompts if v is not None)
+                        if prompt_sum <= 2**63 - 1:
+                            total_prompt_tokens = prompt_sum
+            cum_reasoning = _valid_nonneg_int(last_obs.get("cumulative_reasoning_tokens"))
+            if cum_reasoning is not None:
+                reasoning_tokens_total = cum_reasoning
+            else:
+                per_turn_reasoning = [
+                    _valid_nonneg_int(e.get("reasoning_tokens")) for e in usage_obs_events
+                ]
+                if per_turn_reasoning and all(v is not None for v in per_turn_reasoning):
+                    reasoning_sum = sum(v for v in per_turn_reasoning if v is not None)
+                    if reasoning_sum <= 2**63 - 1:
+                        reasoning_tokens_total = reasoning_sum
+            cum_total = _valid_nonneg_int(last_obs.get("cumulative_total_tokens"))
+            if cum_total is not None:
+                total_tokens_total = cum_total
+
+        # Fallback to summing direct step metrics only when no explicit usage or
+        # token_usage_observation events were present.
+        step_metrics_list = [
+            step["metrics"]
+            for step in steps
+            if step.get("source") == "agent" and isinstance(step.get("metrics"), dict)
+        ]
+        if step_metrics_list and not effective_usage and not usage_obs_events:
+            prompts = [_valid_nonneg_int(m.get("prompt_tokens")) for m in step_metrics_list]
+            if all(v is not None for v in prompts):
+                total_prompt_tokens = sum(v for v in prompts if v is not None)
+            completions = [
+                _valid_nonneg_int(m.get("completion_tokens")) for m in step_metrics_list
+            ]
+            if all(v is not None for v in completions):
+                total_completion_tokens = sum(v for v in completions if v is not None)
+            caches = [_valid_nonneg_int(m.get("cached_tokens")) for m in step_metrics_list]
+            if all(v is not None for v in caches):
+                total_cached_tokens = sum(v for v in caches if v is not None)
+        if step_metrics_list:
+            costs = [_valid_nonneg_float(m.get("cost_usd")) for m in step_metrics_list]
+            if all(v is not None for v in costs):
+                total_cost_usd = round(sum(v for v in costs if v is not None), 8)
+
+        if (
+            total_tokens_total is None
+            and total_prompt_tokens is not None
+            and total_completion_tokens is not None
+            and total_prompt_tokens + total_completion_tokens <= 2**63 - 1
+        ):
+            total_tokens_total = total_prompt_tokens + total_completion_tokens
+
+        final_metrics: dict[str, Any] = {
+            "total_steps": len(steps),
+        }
+        if total_prompt_tokens is not None:
+            final_metrics["total_prompt_tokens"] = total_prompt_tokens
+        if total_completion_tokens is not None:
+            final_metrics["total_completion_tokens"] = total_completion_tokens
+        if total_cached_tokens is not None:
+            final_metrics["total_cached_tokens"] = total_cached_tokens
+        if total_cost_usd is not None:
+            final_metrics["total_cost_usd"] = total_cost_usd
+
+        extra: dict[str, Any] = {}
+        if isinstance(effective_obs, dict):
+            if effective_obs.get("schema"):
+                extra["token_usage_schema"] = str(effective_obs["schema"])
+            if effective_obs.get("status"):
+                extra["token_usage_status"] = str(effective_obs["status"])
+            if isinstance(effective_obs.get("unknown_fields"), list):
+                extra["unknown_fields"] = [str(f) for f in effective_obs["unknown_fields"]]
+            if isinstance(effective_obs.get("diagnostics"), list):
+                extra["diagnostics"] = [str(d) for d in effective_obs["diagnostics"]]
+            calls = _valid_nonneg_int(effective_obs.get("calls"))
+            if calls is not None:
+                extra["calls"] = calls
+        if uncached_input_tokens is not None and (
+            not isinstance(effective_obs, dict)
+            or effective_obs.get("schema") == USAGE_SCHEMA
+        ):
+            extra["uncached_input_tokens"] = uncached_input_tokens
+        if reasoning_tokens_total is not None:
+            extra["reasoning_tokens"] = reasoning_tokens_total
+        if total_tokens_total is not None:
+            extra["total_tokens"] = total_tokens_total
+        if extra:
+            final_metrics["extra"] = extra
+        return final_metrics
 
     def _reset_live_trajectory(self, run_id: str | None = None) -> Path:
         with self._trajectory_lock:
             self._active_run_id = run_id
+            self._live_events = []
             self.logs_dir.mkdir(parents=True, exist_ok=True)
             (self.logs_dir / "trajectory.json").unlink(missing_ok=True)
             path = self.logs_dir / "trajectory.jsonl"
@@ -2201,8 +2585,14 @@ class HLWorkerHarborAgent(BaseAgent):
             with self._trajectory_lock:
                 if run_id is not None and self._active_run_id != run_id:
                     return
+                self._live_events.append(event)
                 with path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(event) + "\n")
+                if event.get("type") == "token_usage_observation":
+                    try:
+                        self._write_atif_atomic_unlocked([], list(self._live_events))
+                    except Exception:
+                        pass
 
         return append_event
 

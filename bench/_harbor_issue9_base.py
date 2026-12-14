@@ -44,6 +44,7 @@ from bench.network_environment import (
     DEFAULT_DOCKER_LABELS as DEFAULT_DOCKER_LABELS,  # noqa: PLC0414 - public re-export through bench.harbor
 )
 from bench.trajectory import TrajectoryReader
+from bench.usage import recover_usage_from_trajectory
 from bench.worker_metrics import harbor_worker_metrics
 from harness.tools.shell import external_agent_command_reason
 from hl.types import TaskDifficulty, TaskDomain, TrialResult, TrialStatus
@@ -1081,6 +1082,15 @@ class HarborRunner:
                 if fallback_trial_dir is not None
                 else []
             )
+            fallback_token_usage: dict[str, int] = {}
+            fallback_usage_obs: dict[str, Any] | None = None
+            if fallback_trial_dir is not None:
+                fallback_token_usage, fallback_usage_obs = (
+                    self._recover_token_usage_from_artifacts(
+                        trial_dir=fallback_trial_dir,
+                        trajectory=fallback_trajectory,
+                    )
+                )
             fallback_status = self._status_from_incomplete_job(
                 returncode=returncode,
                 status_counts=status_counts,
@@ -1090,13 +1100,17 @@ class HarborRunner:
                 status_counts=status_counts,
                 exception_text=fallback_exception,
             )
-            fallback_metadata = {
+            fallback_metadata: dict[str, Any] = {
                 "model_config": self._model_config_metadata(agent_config),
                 "job_result_path": str(job_result_path),
                 "job_result_status_counts": status_counts,
                 "timeout_phase": fallback_timeout_phase,
                 "partial_harbor_artifacts": fallback_trial_dir is not None,
             }
+            if fallback_usage_obs is not None:
+                fallback_metadata["token_usage_observation"] = fallback_usage_obs
+            if fallback_token_usage:
+                fallback_metadata["trial_metrics"] = self._trial_metrics({}, fallback_token_usage)
             if fallback_trial_dir is not None:
                 fallback_metadata.update(
                     self._verifier_runtime_prepare_evidence_metadata(
@@ -1113,6 +1127,7 @@ class HarborRunner:
                 status=fallback_status,
                 error_log=fallback_errors,
                 trajectory=fallback_trajectory,
+                token_usage=fallback_token_usage,
                 wall_time_seconds=wall_time,
                 harbor_job_dir=str(job_path),
                 harbor_trial_dir=str(fallback_trial_dir) if fallback_trial_dir else "",
@@ -1182,6 +1197,19 @@ class HarborRunner:
         trajectory = self._load_trajectory(trial_dir)
         artifacts = self._list_artifacts(trial_dir)
         token_usage = self._token_usage(selected)
+        token_usage_observation = self._token_usage_observation(selected)
+        if not token_usage and self._should_recover_token_usage(
+            selected,
+            token_usage_observation,
+        ):
+            recovered_usage, recovered_obs = self._recover_token_usage_from_artifacts(
+                trial_dir=trial_dir,
+                trajectory=trajectory,
+            )
+            if recovered_usage:
+                token_usage = recovered_usage
+            if recovered_obs is not None:
+                token_usage_observation = recovered_obs
         trial_metrics = self._trial_metrics(selected, token_usage)
         errors: list[str] = []
         if invalid_reward_reason:
@@ -1269,7 +1297,7 @@ class HarborRunner:
             "attempts_observed_for_task": len(deduped_task_attempts)
             or len(unique_all_trials),
             "trial_metrics": trial_metrics,
-            "token_usage_observation": self._token_usage_observation(selected),
+            "token_usage_observation": token_usage_observation,
         }
         metadata.update(
             self._environment_exception_evidence(exception, trial_dir=trial_dir)
@@ -2755,6 +2783,52 @@ class HarborRunner:
             "output": agent_result.get("n_output_tokens"),
         }
         return {key: value for key, value in mapping.items() if type(value) is int and value >= 0}
+
+    @staticmethod
+    def _should_recover_token_usage(
+        trial: dict[str, Any],
+        observation: dict[str, Any] | None,
+    ) -> bool:
+        agent_result = trial.get("agent_result")
+        agent_meta = agent_result.get("metadata") if isinstance(agent_result, dict) else None
+        raw_obs = (
+            agent_meta.get("token_usage_observation")
+            if isinstance(agent_meta, dict)
+            else None
+        )
+        # Never override an explicit incomplete/invalid observation recorded by the Worker.
+        if isinstance(raw_obs, dict) and raw_obs.get("status") in {"incomplete", "invalid"}:
+            return False
+        if isinstance(observation, dict) and observation.get("status") in {
+            "incomplete",
+            "invalid",
+        }:
+            return False
+        return True
+
+    def _load_atif_document(self, trial_dir: Path) -> dict[str, Any] | None:
+        for candidate in (
+            trial_dir / "agent" / "trajectory.json",
+            trial_dir / "trajectory.json",
+        ):
+            if not candidate.is_file():
+                continue
+            try:
+                parsed = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict) and "schema_version" in parsed:
+                return parsed
+        return None
+
+    def _recover_token_usage_from_artifacts(
+        self,
+        *,
+        trial_dir: Path,
+        trajectory: list[dict[str, Any]],
+    ) -> tuple[dict[str, int], dict[str, Any] | None]:
+        atif_doc = self._load_atif_document(trial_dir)
+        return recover_usage_from_trajectory(trajectory, atif_doc=atif_doc)
 
     def _trial_metrics(
         self,

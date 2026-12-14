@@ -21,7 +21,12 @@ from threading import Event, Lock
 from typing import Any, Callable
 
 import litellm
-from bench.usage import normalize_worker_usage, USAGE_SCHEMA
+from bench.usage import (
+    USAGE_SCHEMA,
+    extract_raw_usage_counts,
+    normalize_worker_usage,
+    summarize_usage_observations,
+)
 from bench.worker_metrics import valid_turn_count, worker_metrics_metadata
 
 from harness.config import HarnessConfig, RoleModelConfig
@@ -58,6 +63,11 @@ class HLAgent:
     tool_call_history: list[dict[str, Any]] = field(default_factory=list)
     trajectory: list[dict[str, Any]] = field(default_factory=list)
     token_usage: dict[str, int] = field(default_factory=dict)
+    _live_usage_observations: list[dict[str, Any]] = field(
+        default_factory=list,
+        init=False,
+        repr=False,
+    )
     todo_store: TodoStore = field(default_factory=TodoStore)
     _last_task_id: str | None = field(default=None, init=False, repr=False)
     _last_todo_store_id: int | None = field(default=None, init=False, repr=False)
@@ -168,6 +178,13 @@ class HLAgent:
                     "error": str(exc),
                 }
             )
+            error_metadata: dict[str, Any] = {
+                "rust_worker_core_error": True,
+                **worker_metrics_metadata(self.turn_count, "partial"),
+            }
+            live_obs = self.live_token_usage_observation()
+            if live_obs is not None:
+                error_metadata["token_usage_observation"] = live_obs
             return TrialResult(
                 trial_id=task_context.get("task_id", "unknown"),
                 task_id=task_context.get("task_id", "unknown"),
@@ -183,10 +200,9 @@ class HLAgent:
                 turn_count=self.turn_count,
                 trajectory=self.trajectory,
                 model_used=self._model_name(),
-                token_usage=self.token_usage,
+                token_usage=dict(self.token_usage),
                 error_log=[f"Rust Worker core failed: {exc}"],
-                metadata={"rust_worker_core_error": True, **worker_metrics_metadata(
-                    self.turn_count, "partial")},
+                metadata=error_metadata,
             )
         finally:
             self._last_task_id = str(task_context.get("task_id") or "unknown")
@@ -239,6 +255,7 @@ class HLAgent:
         self.tool_call_history = []
         self.trajectory = []
         self.token_usage = {}
+        self._live_usage_observations = []
         self.completion_blockers = []
         self._prepare_task_todo_store(task_context)
         self._configure_goal_tool(task_context)
@@ -563,6 +580,7 @@ class HLAgent:
         if usage is None and isinstance(response, dict):
             usage = response.get("usage")
         counts, observation = normalize_worker_usage(usage)
+        usage_details = extract_raw_usage_counts(usage, counts, observation)
         return {
             "message": {
                 "content": getattr(message, "content", None) or "",
@@ -571,6 +589,7 @@ class HLAgent:
             },
             "usage": counts,
             "usage_observation": observation,
+            "usage_details": usage_details,
         }
 
     def _llm_error_response_payload(self, exc: Exception) -> dict[str, Any]:
@@ -690,18 +709,10 @@ class HLAgent:
             ("complete" if turn_count is not None and isinstance(payload.get("tool_calls"), list)
              else "partial") if native_metrics else "legacy" if turn_count is not None else "unknown",
             "worker_metrics_v1" if native_metrics else "legacy"))
-        metadata["token_usage_observation"] = {
-            "schema": USAGE_SCHEMA if observations and all(
-                event.get("schema") == USAGE_SCHEMA for event in observations
-            ) else "legacy",
-            "status": "invalid" if any(event.get("status") == "invalid" for event in observations)
-                else "complete" if set(self.token_usage) >= {"input", "cache", "output"}
-                else "incomplete",
-            "calls": len(observations),
-            "unknown_fields": sorted({"input", "cache", "output"} - self.token_usage.keys()),
-            "diagnostics": sorted({reason for event in observations
-                                   for reason in event.get("diagnostics", [])}),
-        }
+        metadata["token_usage_observation"] = summarize_usage_observations(
+            observations,
+            self.token_usage,
+        )
         return TrialResult(
             trial_id=payload.get("trial_id") or task_context.get("task_id", "unknown"),
             task_id=payload.get("task_id") or task_context.get("task_id", "unknown"),
@@ -869,9 +880,29 @@ class HLAgent:
                 return str(provider_fields["reasoning_content"])
         return None
 
+    def live_token_usage_observation(self) -> dict[str, Any] | None:
+        """Return the live v1 usage observation summary for completed LLM calls."""
+        if not self._live_usage_observations:
+            return None
+        return summarize_usage_observations(
+            list(self._live_usage_observations),
+            dict(self.token_usage),
+        )
+
     def _append_trajectory(self, event: dict[str, Any]) -> None:
         """Record one trajectory event and opportunistically persist it live."""
         self.trajectory.append(event)
+        if event.get("type") == "token_usage_observation":
+            self._live_usage_observations.append(event)
+            cum_usage = event.get("cumulative_usage")
+            if isinstance(cum_usage, dict):
+                self.token_usage = {
+                    str(key): value
+                    for key, value in cum_usage.items()
+                    if key in {"input", "cache", "output"}
+                    and type(value) is int
+                    and 0 <= value <= 2**63 - 1
+                }
         if event.get("type") in {"tool_call", "completion_verification", "entrypoint_scan"} \
                 and {"tool", "args", "success"} <= event.keys():
             outcome = {key: value for key, value in event.items() if key != "type"}

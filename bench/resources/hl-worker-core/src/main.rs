@@ -165,6 +165,8 @@ struct LlmResponse {
     #[serde(default)]
     usage_observation: Value,
     #[serde(default)]
+    usage_details: Value,
+    #[serde(default)]
     error: Option<LlmError>,
 }
 
@@ -217,6 +219,8 @@ struct WorkerState {
     entrypoint_scan_tool_call: Option<Value>,
     token_usage: HashMap<String, i64>,
     usage_unknown: HashSet<String>,
+    raw_token_usage: HashMap<String, i64>,
+    raw_usage_unknown: HashSet<String>,
     completion_blockers: Vec<String>,
     memory_failure_summary_lines: Vec<String>,
     max_turns_audit: usize,
@@ -609,6 +613,8 @@ impl WorkerState {
             entrypoint_scan_tool_call: None,
             token_usage: HashMap::new(),
             usage_unknown: HashSet::new(),
+            raw_token_usage: HashMap::new(),
+            raw_usage_unknown: HashSet::new(),
             completion_blockers: Vec::new(),
             memory_failure_summary_lines: Vec::new(),
             max_turns_audit: request.max_turns_audit,
@@ -939,7 +945,17 @@ impl WorkerState {
         }
     }
 
+    #[cfg(test)]
     fn accumulate_usage(&mut self, usage: &Value, observation: &Value) {
+        self.accumulate_usage_with_details(usage, observation, &Value::Null);
+    }
+
+    fn accumulate_usage_with_details(
+        &mut self,
+        usage: &Value,
+        observation: &Value,
+        details: &Value,
+    ) {
         let canonical = observation.get("schema").and_then(Value::as_str)
             == Some("worker_usage_v1_exclusive_input")
             || ["input", "cache", "output"]
@@ -990,10 +1006,15 @@ impl WorkerState {
                 counts.insert(key.to_string(), value);
             }
         }
-        if !canonical {
+        let legacy_inclusive_prompt = if !canonical {
             let raw_anthropic = usage.get("prompt_tokens").is_none()
                 && usage.get("input_tokens").is_some()
                 && usage.get("cache_read_input_tokens").is_some();
+            let raw_input_opt = if raw_anthropic {
+                None
+            } else {
+                counts.get("input").copied()
+            };
             match (counts.get("input").copied(), counts.get("cache").copied()) {
                 (Some(input), Some(_)) if raw_anthropic => {
                     let creation = usage
@@ -1017,7 +1038,10 @@ impl WorkerState {
                     diagnostics.push("legacy_input_cache_unknown_or_invalid".into());
                 }
             }
-        }
+            raw_input_opt
+        } else {
+            None
+        };
         let mut unknown = Vec::new();
         for key in ["input", "cache", "output"] {
             if let Some(value) = counts.get(key) {
@@ -1033,19 +1057,119 @@ impl WorkerState {
                 unknown.push(key);
             }
         }
-        self.append_trajectory(json!({
-            "type": "token_usage_observation", "turn": self.turn_count,
+
+        let valid_nonneg = |value: Option<&Value>| -> Option<i64> {
+            value.and_then(Value::as_i64).filter(|n| *n >= 0)
+        };
+        let invalid_input = diagnostics.iter().any(|reason| {
+            reason.contains("invalid_input")
+                || reason.contains("conflicting_input")
+                || reason.contains("cache_exceeds_input")
+                || reason.contains("invalid_or_conflicting_input")
+                || reason.contains("invalid_cache_creation_or_input_total")
+        });
+        let prompt_tokens = match (counts.get("input").copied(), counts.get("cache").copied()) {
+            (Some(input), Some(cache)) => input.checked_add(cache),
+            _ if !invalid_input => valid_nonneg(details.get("prompt_tokens"))
+                .or(legacy_inclusive_prompt),
+            _ => None,
+        };
+        let cached_tokens = counts
+            .get("cache")
+            .copied()
+            .or_else(|| valid_nonneg(details.get("cached_tokens")));
+        let completion_tokens = counts
+            .get("output")
+            .copied()
+            .or_else(|| valid_nonneg(details.get("completion_tokens")));
+        let reasoning_tokens = valid_nonneg(details.get("reasoning_tokens"))
+            .or_else(|| valid_nonneg(usage.get("reasoning_tokens")))
+            .or_else(|| {
+                valid_nonneg(
+                    usage
+                        .get("completion_tokens_details")
+                        .and_then(|obj| obj.get("reasoning_tokens")),
+                )
+            });
+        let total_tokens = valid_nonneg(details.get("total_tokens"))
+            .or_else(|| valid_nonneg(usage.get("total_tokens")))
+            .or_else(|| match (prompt_tokens, completion_tokens) {
+                (Some(prompt), Some(completion)) => prompt.checked_add(completion),
+                _ => None,
+            });
+
+        let mut raw_turn: HashMap<String, i64> = HashMap::new();
+        for (key, value_opt) in [
+            ("prompt_tokens", prompt_tokens),
+            ("completion_tokens", completion_tokens),
+            ("cached_tokens", cached_tokens),
+            ("reasoning_tokens", reasoning_tokens),
+            ("total_tokens", total_tokens),
+        ] {
+            if let Some(value) = value_opt {
+                raw_turn.insert(key.to_string(), value);
+                let total = self.raw_token_usage.entry(key.to_string()).or_insert(0);
+                if let Some(sum) = total.checked_add(value) {
+                    *total = sum;
+                } else {
+                    self.raw_usage_unknown.insert(key.to_string());
+                }
+            } else {
+                self.raw_usage_unknown.insert(key.to_string());
+            }
+        }
+
+        let mut event = json!({
+            "type": "token_usage_observation",
+            "turn": self.turn_count,
             "schema": if canonical { "worker_usage_v1_exclusive_input" } else { "legacy_bridge_inclusive_input" },
             "status": if diagnostics.iter().any(|reason| !reason.starts_with("missing_")) { "invalid" }
                 else if unknown.is_empty() { "complete" } else { "incomplete" },
-            "unknown_fields": unknown, "diagnostics": diagnostics,
-        }));
+            "unknown_fields": unknown,
+            "diagnostics": diagnostics,
+            "usage": counts,
+            "cumulative_usage": self.reported_usage(),
+        });
+        if let Some(obj) = event.as_object_mut() {
+            for key in [
+                "prompt_tokens",
+                "completion_tokens",
+                "cached_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            ] {
+                if let Some(value) = raw_turn.get(key) {
+                    obj.insert(key.to_string(), json!(value));
+                }
+            }
+            let cumulative_raw = self.reported_raw_usage();
+            for key in [
+                "prompt_tokens",
+                "completion_tokens",
+                "cached_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            ] {
+                if let Some(value) = cumulative_raw.get(key) {
+                    obj.insert(format!("cumulative_{key}"), json!(value));
+                }
+            }
+        }
+        self.append_trajectory(event);
     }
 
     fn reported_usage(&self) -> HashMap<String, i64> {
         self.token_usage
             .iter()
             .filter(|(key, _)| !self.usage_unknown.contains(*key))
+            .map(|(key, value)| (key.clone(), *value))
+            .collect()
+    }
+
+    fn reported_raw_usage(&self) -> HashMap<String, i64> {
+        self.raw_token_usage
+            .iter()
+            .filter(|(key, _)| !self.raw_usage_unknown.contains(*key))
             .map(|(key, value)| (key.clone(), *value))
             .collect()
     }
@@ -1485,7 +1609,11 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
             continue;
         }
         state.pending_tool_round = false;
-        state.accumulate_usage(&response.usage, &response.usage_observation);
+        state.accumulate_usage_with_details(
+            &response.usage,
+            &response.usage_observation,
+            &response.usage_details,
+        );
         let content = response.message.content.clone();
         if !response.message.tool_calls.is_empty() {
             state.pending_prose_completion_without_done_turn = 0;
@@ -22127,7 +22255,25 @@ fn maybe_inject_verification_checkpoint(state: &mut WorkerState) {
     state.verification_checkpoint_count += 1;
 }
 
+fn verification_checkpoint_throttled(state: &WorkerState) -> bool {
+    let max_checkpoints = state.thresholds.verification_checkpoint_max;
+    if state.verification_checkpoint_count >= max_checkpoints {
+        return true;
+    }
+    let cooldown_turns = state.thresholds.verification_checkpoint_cooldown_turns;
+    if state.last_checkpoint_turn > 0
+        && cooldown_turns > 0
+        && state.turn_count.saturating_sub(state.last_checkpoint_turn) < cooldown_turns
+    {
+        return true;
+    }
+    false
+}
+
 fn verification_checkpoint_message(state: &WorkerState) -> Option<String> {
+    if verification_checkpoint_throttled(state) {
+        return None;
+    }
     if state.tool_call_history.len() < state.thresholds.verification_checkpoint_min_tool_calls {
         return None;
     }
@@ -28262,9 +28408,141 @@ fn is_workspace_mutation_tool_call(tool_name: &str, args: &Value) -> bool {
     command_likely_mutates_workspace(args.get("command").and_then(Value::as_str).unwrap_or(""))
 }
 
+fn has_shell_file_redirection(command: &str) -> bool {
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut active_heredocs: Vec<(String, bool)> = Vec::new();
+    for line in command.lines() {
+        if let Some((delimiter, strip_tabs)) = active_heredocs.first() {
+            let candidate = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if candidate == delimiter {
+                active_heredocs.remove(0);
+            }
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let ch = bytes[i] as char;
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if !in_single_quote && ch == '\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if !in_double_quote && ch == '\'' {
+                in_single_quote = !in_single_quote;
+                i += 1;
+                continue;
+            }
+            if !in_single_quote && ch == '"' {
+                in_double_quote = !in_double_quote;
+                i += 1;
+                continue;
+            }
+            if in_single_quote || in_double_quote {
+                i += 1;
+                continue;
+            }
+            if ch == '<' && i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
+                    i += 3;
+                    continue;
+                }
+                i += 2;
+                let strip_tabs = if i < bytes.len() && bytes[i] == b'-' {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                let mut delim = String::new();
+                let mut quote: Option<u8> = None;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                            i += 1;
+                            continue;
+                        }
+                        delim.push(b as char);
+                        i += 1;
+                    } else if matches!(b, b'\'' | b'"') {
+                        quote = Some(b);
+                        i += 1;
+                    } else if b == b'\\' && i + 1 < bytes.len() {
+                        delim.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if b.is_ascii_whitespace()
+                        || matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>')
+                    {
+                        break;
+                    } else {
+                        delim.push(b as char);
+                        i += 1;
+                    }
+                }
+                if !delim.is_empty() {
+                    active_heredocs.push((delim, strip_tabs));
+                }
+                continue;
+            }
+            if ch == '>' {
+                let mut j = i + 1;
+                if j < bytes.len() && matches!(bytes[j], b'>' | b'|') {
+                    j += 1;
+                }
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'&' {
+                    // Descriptor duplication/close such as 2>&1, 1>&2, >&-
+                    if j + 1 < bytes.len()
+                        && (bytes[j + 1].is_ascii_digit() || bytes[j + 1] == b'-')
+                    {
+                        i = j + 2;
+                        continue;
+                    }
+                }
+                let start = j;
+                while j < bytes.len()
+                    && !bytes[j].is_ascii_whitespace()
+                    && !matches!(bytes[j], b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>')
+                {
+                    j += 1;
+                }
+                let target = line[start..j]
+                    .trim_matches(|c| c == '\'' || c == '"');
+                if target.is_empty()
+                    || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr")
+                {
+                    i = j;
+                    continue;
+                }
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
 fn command_likely_mutates_workspace(command: &str) -> bool {
     let lowered = command.to_lowercase();
-    if command.contains('>') {
+    if has_shell_file_redirection(command) {
         return true;
     }
     let mutating = [
@@ -43747,13 +44025,13 @@ PY";
         );
 
         state.turn_count = 3;
-        state.verification_checkpoint_count = 1;
+        state.verification_checkpoint_count = 0;
         state.last_workspace_change_turn = 2;
         state.last_verification_turn = 0;
         state.last_checkpoint_turn = 0;
         state.tool_call_history = vec![json!({})];
         maybe_inject_verification_checkpoint(&mut state);
-        assert_eq!(state.verification_checkpoint_count, 2);
+        assert_eq!(state.verification_checkpoint_count, 1);
         assert_eq!(count_events(&state, "verification_checkpoint"), 1);
         assert_eq!(
             latest_event(&state, "verification_checkpoint")
@@ -43774,6 +44052,109 @@ PY";
                 .and_then(Value::as_bool),
             Some(false)
         );
+        // Max cap suppresses subsequent verification_checkpoint spam without stopping the loop.
+        state.turn_count = 10;
+        state.last_workspace_change_turn = 10;
+        maybe_inject_verification_checkpoint(&mut state);
+        assert_eq!(state.verification_checkpoint_count, 1);
+        assert_eq!(count_events(&state, "verification_checkpoint"), 1);
+    }
+
+    #[test]
+    fn verification_checkpoint_respects_cooldown_and_max_cap() {
+        let mut state = worker_state_for_unit_tests();
+        state.thresholds.verification_checkpoint_min_tool_calls = 4;
+        state.thresholds.verification_checkpoint_cooldown_turns = 4;
+        state.thresholds.verification_checkpoint_max = 4;
+        state.tool_call_history = vec![json!({}), json!({}), json!({}), json!({})];
+
+        // Simulate 30 consecutive turns with workspace mutations and no local verification.
+        let mut fired_turns = Vec::new();
+        for turn in 2..=30 {
+            state.turn_count = turn;
+            state.last_workspace_change_turn = turn;
+            let before = state.verification_checkpoint_count;
+            maybe_inject_verification_checkpoint(&mut state);
+            if state.verification_checkpoint_count > before {
+                fired_turns.push(turn);
+            }
+        }
+        assert_eq!(fired_turns, vec![2, 6, 10, 14]);
+        assert_eq!(state.verification_checkpoint_count, 4);
+        assert_eq!(count_events(&state, "verification_checkpoint"), 4);
+    }
+
+    #[test]
+    fn read_only_redirections_and_quoted_comparisons_do_not_mutate_workspace() {
+        assert!(!command_likely_mutates_workspace(
+            "cd /app/ocaml && ls -la && git status 2>&1 | head -50"
+        ));
+        assert!(!command_likely_mutates_workspace(
+            "cd /app/ocaml && awk 'NR>=600 && NR<=680' runtime/shared_heap.c | cat -n"
+        ));
+        assert!(!command_likely_mutates_workspace(
+            "cd /app && grep -n foo bar.c 2>/dev/null | head -20"
+        ));
+        assert!(!command_likely_mutates_workspace(
+            "python3 -c \"if 5 > 3: print('ok')\""
+        ));
+        assert!(!command_likely_mutates_workspace(
+            "python3 - <<'PY'\nif 5 > 3:\n    print('inspect')\nPY"
+        ));
+        assert!(command_likely_mutates_workspace(
+            "printf more-work > /tmp/checkpoint-output.txt"
+        ));
+        assert!(command_likely_mutates_workspace(
+            "cd /app && cat > /app/jump_analyzer.py <<'EOF'\nprint(1)\nEOF"
+        ));
+        assert!(command_likely_mutates_workspace(
+            "echo line >> /app/output.log"
+        ));
+    }
+
+    #[test]
+    fn token_usage_observation_records_per_turn_and_cumulative_counts() {
+        let mut state = worker_state_for_unit_tests();
+        state.turn_count = 1;
+        state.accumulate_usage_with_details(
+            &json!({"input": 86, "cache": 1920, "output": 300}),
+            &json!({"schema": "worker_usage_v1_exclusive_input", "status": "complete", "diagnostics": []}),
+            &json!({"prompt_tokens": 2006, "completion_tokens": 300, "cached_tokens": 1920, "reasoning_tokens": 120, "total_tokens": 2306}),
+        );
+        let first = latest_event(&state, "token_usage_observation").clone();
+        assert_eq!(first["usage"], json!({"input": 86, "cache": 1920, "output": 300}));
+        assert_eq!(first["cumulative_usage"], json!({"input": 86, "cache": 1920, "output": 300}));
+        assert_eq!(first["prompt_tokens"], json!(2006));
+        assert_eq!(first["completion_tokens"], json!(300));
+        assert_eq!(first["cached_tokens"], json!(1920));
+        assert_eq!(first["reasoning_tokens"], json!(120));
+        assert_eq!(first["total_tokens"], json!(2306));
+        assert_eq!(first["cumulative_prompt_tokens"], json!(2006));
+        assert_eq!(first["cumulative_completion_tokens"], json!(300));
+        assert_eq!(first["cumulative_cached_tokens"], json!(1920));
+        assert_eq!(first["cumulative_reasoning_tokens"], json!(120));
+        assert_eq!(first["cumulative_total_tokens"], json!(2306));
+
+        // Second turn omits cache and reasoning_tokens; cumulative exclusive input/cache
+        // and cumulative_reasoning_tokens must be dropped rather than fabricated.
+        state.turn_count = 2;
+        state.accumulate_usage_with_details(
+            &json!({"output": 50}),
+            &json!({"schema": "worker_usage_v1_exclusive_input", "status": "incomplete", "diagnostics": ["missing_cache"]}),
+            &json!({"prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050}),
+        );
+        let second = latest_event(&state, "token_usage_observation").clone();
+        assert_eq!(second["status"], json!("incomplete"));
+        assert_eq!(second["usage"], json!({"output": 50}));
+        assert_eq!(second["cumulative_usage"], json!({"output": 350}));
+        assert_eq!(second["prompt_tokens"], json!(1000));
+        assert_eq!(second["cumulative_prompt_tokens"], json!(3006));
+        assert_eq!(second["cumulative_completion_tokens"], json!(350));
+        assert_eq!(second["cumulative_total_tokens"], json!(3356));
+        assert!(second.get("cached_tokens").is_none());
+        assert!(second.get("cumulative_cached_tokens").is_none());
+        assert!(second.get("reasoning_tokens").is_none());
+        assert!(second.get("cumulative_reasoning_tokens").is_none());
     }
 
     #[test]
