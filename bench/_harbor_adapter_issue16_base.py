@@ -1824,8 +1824,12 @@ class HLWorkerHarborAgent(BaseAgent):
                 if isinstance(result_usage_obs, dict):
                     context.metadata["token_usage_observation"] = dict(result_usage_obs)
                 context.metadata.update(worker_status="cancelled", worker_verified=False)
+                had_live_worker_events = self._has_live_worker_events()
                 self._append_metrics_snapshot(context, run_id, result.task_id)
-                atif_events = list(self._live_events) or list(result.trajectory)
+                atif_events = self._resolve_live_atif_events(
+                    result.trajectory,
+                    had_live_worker_events=had_live_worker_events,
+                )
                 if has_authoritative_usage:
                     atif_token_usage: dict[str, int] | None = dict(result.token_usage)
                 else:
@@ -1923,12 +1927,12 @@ class HLWorkerHarborAgent(BaseAgent):
                 if isinstance(live_usage_obs, dict):
                     metadata["token_usage_observation"] = dict(live_usage_obs)
                 context.metadata = metadata
+                had_live_worker_events = self._has_live_worker_events()
                 self._append_metrics_snapshot(context, run_id, task_id)
-                live_events = list(self._live_events)
-                if not live_events:
-                    agent_traj = getattr(agent, "trajectory", None)
-                    if isinstance(agent_traj, list):
-                        live_events = list(agent_traj)
+                live_events = self._resolve_live_atif_events(
+                    getattr(agent, "trajectory", None),
+                    had_live_worker_events=had_live_worker_events,
+                )
                 self._write_atif_atomic_unlocked(
                     outcomes or [],
                     live_events,
@@ -1945,17 +1949,39 @@ class HLWorkerHarborAgent(BaseAgent):
                 usage, live_usage_obs = self._snapshot_agent_usage(agent)
                 history = getattr(agent, "tool_call_history", None)
                 outcomes = list(history) if isinstance(history, list) else []
-                live_events = list(self._live_events)
-                if not live_events:
-                    agent_traj = getattr(agent, "trajectory", None)
-                    if isinstance(agent_traj, list):
-                        live_events = list(agent_traj)
+                live_events = self._resolve_live_atif_events(
+                    getattr(agent, "trajectory", None),
+                )
                 self._write_atif_atomic_unlocked(
                     outcomes,
                     live_events,
                     token_usage=usage,
                     token_usage_observation=live_usage_obs,
                 )
+
+    def _has_live_worker_events(self) -> bool:
+        return any(
+            isinstance(event, dict)
+            and str(event.get("type") or "").strip().lower() != "worker_metrics_snapshot"
+            for event in self._live_events
+        )
+
+    def _resolve_live_atif_events(
+        self,
+        fallback_trajectory: Any,
+        *,
+        had_live_worker_events: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        has_worker_events = (
+            self._has_live_worker_events()
+            if had_live_worker_events is None
+            else had_live_worker_events
+        )
+        if has_worker_events:
+            return list(self._live_events)
+        if isinstance(fallback_trajectory, list) and fallback_trajectory:
+            return [*fallback_trajectory, *self._live_events]
+        return list(self._live_events)
 
     def _append_metrics_snapshot(self, context: AgentContext, run_id: str, task_id: str) -> None:
         event = {"type": "worker_metrics_snapshot", "run_id": run_id, "task_id": task_id,

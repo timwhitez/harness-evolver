@@ -1912,3 +1912,275 @@ def test_live_and_final_atif_flushes_match_on_all_fields_unknown_invalid(
     Trajectory.model_validate(v1_live, strict=True)
     assert v1_live["final_metrics"] == v1_final["final_metrics"]
     assert "total_prompt_tokens" not in v1_live["final_metrics"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Live-Fix Review Round 3 regressions (#81-1, #81 defensive note)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_cancelled_and_partial_atif_writes_preserve_trajectory_fallback_with_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Finding #81-1: _append_metrics_snapshot must not block agent/result.trajectory fallback."""
+    usage_obs = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": USAGE_SCHEMA,
+        "status": "incomplete",
+        "unknown_fields": ["cache", "input"],
+        "diagnostics": ["missing_cache"],
+        "usage": {"output": 50},
+        "cumulative_usage": {"output": 50},
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "reasoning_tokens": 30,
+        "total_tokens": 1050,
+        "cumulative_prompt_tokens": 1000,
+        "cumulative_completion_tokens": 50,
+        "cumulative_reasoning_tokens": 30,
+        "cumulative_total_tokens": 1050,
+    }
+    tool_call_1 = {
+        "type": "tool_call",
+        "turn": 1,
+        "tool": "bash",
+        "args": {"command": "echo step1"},
+        "output": "step1",
+        "success": True,
+    }
+    tool_call_2 = {
+        "type": "tool_call",
+        "turn": 2,
+        "tool": "bash",
+        "args": {"command": "echo step2"},
+        "output": "step2",
+        "success": True,
+    }
+    live_obs_summary = {
+        "schema": USAGE_SCHEMA,
+        "status": "incomplete",
+        "unknown_fields": ["cache", "input"],
+        "diagnostics": ["missing_cache"],
+        "calls": 1,
+    }
+
+    # Case 1: _snapshot_cancelled_metrics with empty _live_events falls back to agent.trajectory
+    # AND includes the appended worker_metrics_snapshot event.
+    cancel_dir = tmp_path / "r3_cancel_fallback"
+    adapter = HLWorkerHarborAgent(logs_dir=cancel_dir, model_name="MiniMax-M4")
+    run_id = "run-r3-cancel-fallback"
+    adapter._reset_live_trajectory(run_id)
+    assert adapter._live_events == []
+
+    agent = SimpleNamespace(
+        _model_requests_observed=True,
+        turn_count=1,
+        token_usage={"output": 50},
+        live_token_usage_observation=lambda: dict(live_obs_summary),
+        tool_call_history=[tool_call_1],
+        trajectory=[usage_obs, tool_call_1],
+    )
+    context = SimpleNamespace()
+    adapter._snapshot_cancelled_metrics(agent, context, run_id, "r3-cancel-task")
+
+    cancel_atif = json.loads((cancel_dir / "trajectory.json").read_text(encoding="utf-8"))
+    validated_cancel = Trajectory.model_validate(cancel_atif, strict=True)
+    assert validated_cancel.final_metrics is not None
+    assert validated_cancel.final_metrics.total_steps == 3
+    assert [
+        (step.source, step.extra.get("event_type") if step.extra else None)
+        for step in validated_cancel.steps
+    ] == [
+        ("system", "token_usage_observation"),
+        ("agent", "tool_call"),
+        ("system", "worker_metrics_snapshot"),
+    ]
+    agent_step = validated_cancel.steps[1]
+    assert agent_step.metrics is not None
+    assert agent_step.metrics.prompt_tokens == 1000
+    assert agent_step.metrics.completion_tokens == 50
+    assert agent_step.metrics.extra == {"reasoning_tokens": 30, "total_tokens": 1050}
+    assert validated_cancel.final_metrics.total_prompt_tokens == 1000
+    assert validated_cancel.final_metrics.total_completion_tokens == 50
+    assert validated_cancel.final_metrics.extra is not None
+    assert validated_cancel.final_metrics.extra["reasoning_tokens"] == 30
+    assert validated_cancel.final_metrics.extra["total_tokens"] == 1050
+
+    # Case 1b: Follow-up late _publish_worker_result(..., partial=True) when _live_events contains
+    # ONLY the prior worker_metrics_snapshot still falls back to result.trajectory without dropping it.
+    late_result = TrialResult(
+        trial_id="r3-late",
+        task_id="r3-cancel-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.EASY,
+        status=TrialStatus.TIMEOUT,
+        turn_count=2,
+        tool_calls=[tool_call_1, tool_call_2],
+        trajectory=[usage_obs, tool_call_1, tool_call_2],
+        token_usage={"output": 50},
+        metadata={
+            "worker_metrics_observation": {"schema": "worker_metrics_v1", "status": "partial"},
+            "token_usage_observation": dict(live_obs_summary),
+        },
+    )
+    adapter._publish_worker_result(late_result, context, run_id, partial=True)
+    late_atif = json.loads((cancel_dir / "trajectory.json").read_text(encoding="utf-8"))
+    validated_late = Trajectory.model_validate(late_atif, strict=True)
+    assert validated_late.final_metrics is not None
+    assert [
+        (step.source, step.extra.get("event_type") if step.extra else None)
+        for step in validated_late.steps
+    ] == [
+        ("system", "token_usage_observation"),
+        ("agent", "tool_call"),
+        ("agent", "tool_call"),
+        ("system", "worker_metrics_snapshot"),
+        ("system", "worker_metrics_snapshot"),
+    ]
+    assert validated_late.final_metrics.total_prompt_tokens == 1000
+    assert validated_late.final_metrics.extra is not None
+    assert validated_late.final_metrics.extra["reasoning_tokens"] == 30
+    assert validated_late.final_metrics.extra["total_tokens"] == 1050
+
+    # Case 2: Direct _publish_worker_result(..., partial=True) with empty _live_events falls back
+    # to result.trajectory AND includes the appended worker_metrics_snapshot event.
+    partial_dir = tmp_path / "r3_partial_fallback"
+    adapter2 = HLWorkerHarborAgent(logs_dir=partial_dir, model_name="MiniMax-M4")
+    run_id2 = "run-r3-partial-fallback"
+    adapter2._reset_live_trajectory(run_id2)
+    assert adapter2._live_events == []
+
+    partial_result = TrialResult(
+        trial_id="r3-partial",
+        task_id="r3-partial-task",
+        task_domain=TaskDomain.SOFTWARE_ENGINEERING,
+        task_difficulty=TaskDifficulty.EASY,
+        status=TrialStatus.TIMEOUT,
+        turn_count=1,
+        tool_calls=[tool_call_1],
+        trajectory=[usage_obs, tool_call_1],
+        token_usage={"output": 50},
+        metadata={
+            "worker_metrics_observation": {"schema": "worker_metrics_v1", "status": "partial"},
+            "token_usage_observation": dict(live_obs_summary),
+        },
+    )
+    adapter2._publish_worker_result(
+        partial_result, SimpleNamespace(metadata=None), run_id2, partial=True
+    )
+
+    partial_atif = json.loads((partial_dir / "trajectory.json").read_text(encoding="utf-8"))
+    validated_partial = Trajectory.model_validate(partial_atif, strict=True)
+    assert validated_partial.final_metrics is not None
+    assert validated_partial.final_metrics.total_steps == 3
+    assert [
+        (step.source, step.extra.get("event_type") if step.extra else None)
+        for step in validated_partial.steps
+    ] == [
+        ("system", "token_usage_observation"),
+        ("agent", "tool_call"),
+        ("system", "worker_metrics_snapshot"),
+    ]
+    assert validated_partial.final_metrics.total_prompt_tokens == 1000
+    assert validated_partial.final_metrics.total_completion_tokens == 50
+    assert validated_partial.final_metrics.extra is not None
+    assert validated_partial.final_metrics.extra["reasoning_tokens"] == 30
+    assert validated_partial.final_metrics.extra["total_tokens"] == 1050
+
+    # Case 3: Streaming run with existing live worker events preserves _live_events without duplicating.
+    stream_dir = tmp_path / "r3_streaming_normal"
+    adapter3 = HLWorkerHarborAgent(logs_dir=stream_dir, model_name="MiniMax-M4")
+    run_id3 = "run-r3-streaming"
+    live_path3 = adapter3._reset_live_trajectory(run_id3)
+    sink3 = adapter3._live_trajectory_sink(live_path3, run_id3)
+    sink3(usage_obs)
+    sink3(tool_call_1)
+    adapter3._snapshot_cancelled_metrics(agent, SimpleNamespace(), run_id3, "r3-stream-task")
+    stream_atif = json.loads((stream_dir / "trajectory.json").read_text(encoding="utf-8"))
+    validated_stream = Trajectory.model_validate(stream_atif, strict=True)
+    assert validated_stream.final_metrics is not None
+    assert validated_stream.final_metrics.total_steps == 3
+    assert [
+        (step.source, step.extra.get("event_type") if step.extra else None)
+        for step in validated_stream.steps
+    ] == [
+        ("system", "token_usage_observation"),
+        ("agent", "tool_call"),
+        ("system", "worker_metrics_snapshot"),
+    ]
+
+
+def test_recover_usage_from_observation_events_invalid_with_empty_unknown_fields_taints_all_fields() -> None:
+    """#81 defensive note: status='invalid' with unknown_fields=[] must taint input/cache/output."""
+    malformed_invalid = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": USAGE_SCHEMA,
+        "status": "invalid",
+        "unknown_fields": [],
+        "diagnostics": ["malformed_provider_payload"],
+        "usage": {"input": 100, "cache": 50, "output": 20},
+        "cumulative_usage": {"input": 100, "cache": 50, "output": 20},
+        "prompt_tokens": 150,
+        "cached_tokens": 50,
+        "completion_tokens": 20,
+    }
+    usage_single, obs_single = recover_usage_from_trajectory([malformed_invalid])
+    assert usage_single == {}
+    assert obs_single == {
+        "schema": USAGE_SCHEMA,
+        "status": "invalid",
+        "calls": 1,
+        "unknown_fields": ["cache", "input", "output"],
+        "diagnostics": ["malformed_provider_payload"],
+        "recovered_from": "trajectory.jsonl",
+    }
+
+    # Multi-turn: a prior complete turn followed by status='invalid' & unknown_fields=[] must
+    # fail closed on all three fields rather than summing numeric `usage` from the invalid turn.
+    valid_turn1 = {
+        "type": "token_usage_observation",
+        "turn": 1,
+        "schema": USAGE_SCHEMA,
+        "status": "complete",
+        "unknown_fields": [],
+        "diagnostics": [],
+        "usage": {"input": 100, "cache": 50, "output": 20},
+        "cumulative_usage": {"input": 100, "cache": 50, "output": 20},
+    }
+    malformed_turn2 = {**malformed_invalid, "turn": 2}
+    usage_multi, obs_multi = recover_usage_from_trajectory([valid_turn1, malformed_turn2])
+    assert usage_multi == {}
+    assert obs_multi == {
+        "schema": USAGE_SCHEMA,
+        "status": "invalid",
+        "calls": 2,
+        "unknown_fields": ["cache", "input", "output"],
+        "diagnostics": ["malformed_provider_payload"],
+        "recovered_from": "trajectory.jsonl",
+    }
+
+    # Control: status='invalid' with explicit partial unknown_fields=['input', 'cache'] still
+    # preserves known valid output counts.
+    partial_invalid_turn2 = {
+        "type": "token_usage_observation",
+        "turn": 2,
+        "schema": USAGE_SCHEMA,
+        "status": "invalid",
+        "unknown_fields": ["input", "cache"],
+        "diagnostics": ["cache_exceeds_input"],
+        "usage": {"output": 15},
+    }
+    usage_partial, obs_partial = recover_usage_from_trajectory(
+        [valid_turn1, partial_invalid_turn2]
+    )
+    assert usage_partial == {"output": 35}
+    assert obs_partial == {
+        "schema": USAGE_SCHEMA,
+        "status": "invalid",
+        "calls": 2,
+        "unknown_fields": ["cache", "input"],
+        "diagnostics": ["cache_exceeds_input"],
+        "recovered_from": "trajectory.jsonl",
+    }

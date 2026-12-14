@@ -1528,3 +1528,124 @@ def test_prepare_mission_debug_prefers_non_empty_scope_candidate_over_empty_scop
     assert selected["allowed_edit_paths"] == ["crates/hl-worker-core"]
     assert mixed_ev["selected_candidate_id"] == selected["id"]
     assert mixed_ev.get("filtered_empty_scope_candidate_ids")
+
+
+# ---------------------------------------------------------------------------
+# Review Round 3 Finding #81-2 — prepare_mission_debug with allowed_edit_paths=None
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_mission_debug_accepts_explicit_none_allowed_edit_paths(tmp_path):
+    """Exact #81-2 repro: allowed_edit_paths=None must not raise ValidationError and matches omission."""
+    builder = WorkPacketBuilder(repo_root=tmp_path, memory_path=tmp_path / "trials")
+    mission_with_none = {
+        "mission_id": "m1",
+        "objective": "obj",
+        "evidence_summary": {},
+        "feature_candidates": [
+            {
+                "id": "mission-attributed-test-none",
+                "title": "t",
+                "rationale": "r",
+                "success_signal": "s",
+                "allowed_edit_paths": None,
+            }
+        ],
+    }
+    mission_omitted = {
+        "mission_id": "m1",
+        "objective": "obj",
+        "evidence_summary": {},
+        "feature_candidates": [
+            {
+                "id": "mission-attributed-test-none",
+                "title": "t",
+                "rationale": "r",
+                "success_signal": "s",
+            }
+        ],
+    }
+
+    prepared_none = builder.prepare_mission_debug(mission_with_none)
+    prepared_omitted = builder.prepare_mission_debug(mission_omitted)
+
+    assert prepared_none["feature_candidates"] == prepared_omitted["feature_candidates"]
+    assert len(prepared_none["feature_candidates"]) == 1
+    assert "allowed_edit_paths" not in prepared_none["feature_candidates"][0]
+    assert prepared_none["evidence_summary"]["selected_candidate_id"] == (
+        "mission-attributed-test-none"
+    )
+    assert "skip_codex_update" not in prepared_none["evidence_summary"]
+    assert "filtered_empty_scope_candidate_ids" not in prepared_none["evidence_summary"]
+
+    # Confirm downstream _validate_mission_scope treats the prepared candidate as unrestricted.
+    engine = CodexUpdateEngine(repo_root=tmp_path)
+    rule = report_contract.rule_for_id("report.mission_scope")
+    assert rule is not None
+    findings = report_contract.ViolationCollector()
+    ctx = report_contract.ReportValidationContext(
+        changed_files=["scripts/run_campaign.py"],
+        mission_debug=prepared_none,
+    )
+    engine._validate_mission_scope(rule, {"summary": "fix"}, ctx, findings)
+    assert findings.violations == []
+
+    # Mixed explicit [] and explicit None: empty-scope candidate is filtered out, None candidate is kept.
+    mixed_empty_and_none = {
+        "mission_id": "m2",
+        "objective": "obj",
+        "evidence_summary": {},
+        "feature_candidates": [
+            {
+                "id": "mission-attributed-empty",
+                "title": "empty",
+                "rationale": "r",
+                "success_signal": "s",
+                "allowed_edit_paths": [],
+            },
+            {
+                "id": "mission-attributed-none-fallback",
+                "title": "none",
+                "rationale": "r",
+                "success_signal": "s",
+                "allowed_edit_paths": None,
+            },
+        ],
+    }
+    prepared_mixed = builder.prepare_mission_debug(mixed_empty_and_none)
+    assert "skip_codex_update" not in prepared_mixed["evidence_summary"]
+    assert prepared_mixed["evidence_summary"]["filtered_empty_scope_candidate_ids"] == [
+        "mission-attributed-empty"
+    ]
+    assert prepared_mixed["evidence_summary"]["selected_candidate_id"] == (
+        "mission-attributed-none-fallback"
+    )
+    assert "allowed_edit_paths" not in prepared_mixed["feature_candidates"][0]
+
+    # Mixed explicit None and non-empty scope: prefers non-empty scoped candidate.
+    mixed_none_and_scoped = {
+        "mission_id": "m3",
+        "objective": "obj",
+        "evidence_summary": {},
+        "feature_candidates": [
+            {
+                "id": "mission-attributed-none-first",
+                "title": "none",
+                "rationale": "r",
+                "success_signal": "s",
+                "allowed_edit_paths": None,
+            },
+            {
+                "id": "mission-attributed-scoped-second",
+                "title": "scoped",
+                "rationale": "r",
+                "success_signal": "s",
+                "allowed_edit_paths": ["bench"],
+            },
+        ],
+    }
+    prepared_prefer_scoped = builder.prepare_mission_debug(mixed_none_and_scoped)
+    assert prepared_prefer_scoped["evidence_summary"]["selected_candidate_id"] == (
+        "mission-attributed-scoped-second"
+    )
+    assert prepared_prefer_scoped["feature_candidates"][0]["allowed_edit_paths"] == ["bench"]

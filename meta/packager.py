@@ -418,7 +418,16 @@ class WorkPacketBuilder:
         ]
         planner = MissionPlanner()
         validated_pairs = [
-            (raw_candidate, MissionFeatureCandidate.model_validate(raw_candidate))
+            (
+                raw_candidate,
+                MissionFeatureCandidate.model_validate(
+                    {
+                        key: value
+                        for key, value in raw_candidate.items()
+                        if not (key == "allowed_edit_paths" and value is None)
+                    }
+                ),
+            )
             for raw_candidate in raw_candidates
         ]
         candidates: list[dict[str, Any]] = []

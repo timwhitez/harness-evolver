@@ -326,8 +326,14 @@ def _recover_usage_from_observation_events(
     any_numeric_present = False
     for event in obs_events:
         turn_counts: dict[str, int] = {}
-        event_unknown = set(str(f) for f in (event.get("unknown_fields") or []))
+        event_unknown = {
+            str(f).strip()
+            for f in (event.get("unknown_fields") or [])
+            if str(f).strip()
+        }
         event_invalid = event.get("status") == "invalid"
+        if event_invalid and not (event_unknown & {"input", "cache", "output"}):
+            event_unknown.update({"input", "cache", "output"})
         raw_usage = event.get("usage")
         if isinstance(raw_usage, dict):
             for key in ("input", "cache", "output"):
@@ -365,12 +371,21 @@ def _recover_usage_from_observation_events(
         last_cum = obs_events[-1].get("cumulative_usage")
         if isinstance(last_cum, dict):
             all_unknown = {
-                str(f)
+                str(f).strip()
                 for event in obs_events
                 for f in (event.get("unknown_fields") or [])
+                if str(f).strip()
             }
             if any(
-                event.get("status") == "invalid" and not (event.get("unknown_fields") or [])
+                event.get("status") == "invalid"
+                and not (
+                    {
+                        str(f).strip()
+                        for f in (event.get("unknown_fields") or [])
+                        if str(f).strip()
+                    }
+                    & {"input", "cache", "output"}
+                )
                 for event in obs_events
             ):
                 all_unknown.update({"input", "cache", "output"})
