@@ -1396,6 +1396,3 @@ roles:
         assert "reset" in terminated
         assert signal.getsignal(signal.SIGTERM) == orig_sigterm
         assert signal.getsignal(signal.SIGINT) == orig_sigint
-
-
-

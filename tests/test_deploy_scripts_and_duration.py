@@ -2939,6 +2939,3 @@ def test_terminate_process_tree_handles_permission_error_gracefully(monkeypatch)
             CodexUpdateEngine._terminate_process_tree(ep)  # type: ignore[arg-type]
             assert ep.stdout.closed is True
             assert ep.stderr.closed is True
-
-
-

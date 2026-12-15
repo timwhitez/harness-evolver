@@ -15913,7 +15913,3 @@ def test_codex_update_rolls_back_partial_edits_on_base_exception_during_codex_ex
     assert (repo_dir / "bench" / "agent.py").read_text() == "original\n"
     assert not (repo_dir / "harness" / "unvalidated_new.py").exists()
     assert (repo_dir / "harness" / "tool.py").read_text() == "dirty-baseline\n"
-
-
-
-
