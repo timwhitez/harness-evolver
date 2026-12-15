@@ -13,6 +13,7 @@ import pytest
 import hl.submit as module
 from hl.submit import SubmitConfig, SubmitGate
 from hl.submission_storage import write_exclusive_json
+from scripts import submit_once as cli
 
 
 def gate_for(root: Path, **options) -> SubmitGate:
@@ -127,6 +128,64 @@ def test_upload_error_is_uncertain_and_not_retried(tmp_path, monkeypatch):
     assert not result.submitted
     assert Path(result.intent_path).exists()
     assert not gate.submit_once(**args).eligible
+
+
+@pytest.mark.parametrize(
+    ('case', 'expected_exit', 'expected_returncode'),
+    [
+        ('transport_error', 1, None),
+        ('dry_run', 0, None),
+        ('upload_disabled', 0, None),
+        ('success', 0, 0),
+        ('known_failure', 7, 7),
+        ('result_write_failed', 1, 0),
+    ],
+)
+def test_cli_reports_upload_outcome_and_retains_intent(
+    tmp_path, monkeypatch, capsys, case, expected_exit, expected_returncode,
+):
+    config = gate_for(tmp_path).config
+    monkeypatch.setattr(cli, '_load_submit_config', lambda _: config)
+    monkeypatch.setattr(SubmitGate, '_harbor_auth_ok', lambda _: True)
+    job = tmp_path / 'job'
+    job.mkdir()
+    records = tmp_path / 'submissions'
+    args = [
+        'submit_once.py', '--campaign-id', 'cli-fixture', '--best-job-dir', str(job),
+        '--score', '1', '--tasks-evaluated', '1', '--full-regression-passed',
+        '--submissions-dir', str(records), '--json',
+    ]
+    if case == 'dry_run':
+        args.append('--dry-run')
+    if case == 'upload_disabled':
+        args.append('--no-harbor-upload')
+    monkeypatch.setattr(cli.sys, 'argv', args)
+
+    def upload(command, **_kwargs):
+        assert command[:2] == ['harbor', 'upload']
+        assert case not in ('dry_run', 'upload_disabled')
+        if case == 'transport_error':
+            raise OSError('fixture: transport interrupted')
+        return subprocess.CompletedProcess(command, expected_returncode, '', '')
+
+    monkeypatch.setattr(module.subprocess, 'run', upload)
+    if case == 'result_write_failed':
+        def fail_result_write(path, payload):
+            if not path.name.endswith('.intent.json'):
+                raise OSError('fixture: result disk failure')
+            return write_exclusive_json(path, payload)
+
+        monkeypatch.setattr(module, 'write_exclusive_json', fail_result_write)
+
+    assert cli.main() == expected_exit
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['returncode'] == expected_returncode
+    assert payload['submitted'] == (expected_returncode == 0)
+    assert payload['upload_skipped'] == (case == 'upload_disabled')
+    assert payload['outcome_unknown'] == (case == 'transport_error')
+    assert payload['result_persistence_failed'] == (case == 'result_write_failed')
+    assert payload['intent_persisted'] == (case != 'dry_run')
+    assert (records / 'cli-fixture.intent.json').is_file() == payload['intent_persisted']
 
 
 def test_result_failure_does_not_undo_successful_upload(tmp_path, monkeypatch):

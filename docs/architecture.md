@@ -46,6 +46,12 @@ The engine that drives the optimization loop.
 | `compression.py` | Absorb/compress trigger planning while preserving raw evidence |
 | `submit.py` | One-shot submit gate with explicit opt-in and duplicate prevention |
 
+`scripts/submit_once.py --json` reports `outcome_unknown`, `intent_persisted`,
+and `result_persistence_failed` separately from the Harbor return code. A
+non-dry-run upload exits 1 if the outcome is unknown or the result could
+not be saved. Check the retained intent and reconcile the remote status
+before taking further action. The at-most-once gate still applies.
+
 ### 2. Harness (`harness/`)
 
 The components being optimized — each is an independently versioned, editable "Policy."
