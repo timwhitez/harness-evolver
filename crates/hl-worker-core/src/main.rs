@@ -349,6 +349,7 @@ struct WorkerState {
     single_file_deliverable_contract_observed_turn: usize,
     last_single_file_deliverable_preflight_turn: usize,
     last_single_file_deliverable_preflight_checkpoint_turn: usize,
+    last_single_file_deliverable_finalization_checkpoint_turn: usize,
     deliverable_size_cap_checkpoint_injected: bool,
     declared_deliverable_size_cap: Option<DeliverableSizeCapEvidence>,
     deliverable_size_cap_preflight_turns: HashMap<String, usize>,
@@ -761,6 +762,7 @@ impl WorkerState {
             single_file_deliverable_contract_observed_turn,
             last_single_file_deliverable_preflight_turn: 0,
             last_single_file_deliverable_preflight_checkpoint_turn: 0,
+            last_single_file_deliverable_finalization_checkpoint_turn: 0,
             deliverable_size_cap_checkpoint_injected: false,
             declared_deliverable_size_cap,
             deliverable_size_cap_preflight_turns: HashMap::new(),
@@ -1854,11 +1856,18 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
                     } else {
                         maybe_inject_single_file_deliverable_hygiene_checkpoint(state)
                     };
+                let single_file_finalization_checkpoint_injected =
+                    if single_file_hygiene_checkpoint_injected {
+                        true
+                    } else {
+                        maybe_inject_single_file_deliverable_finalization_checkpoint(state)
+                    };
                 let earlier_checkpoint_injected = sqlite_wal_checkpoint_injected
                     || recovered_json_preflight_checkpoint_injected
                     || size_cap_checkpoint_injected
                     || single_file_preflight_checkpoint_injected
-                    || single_file_hygiene_checkpoint_injected;
+                    || single_file_hygiene_checkpoint_injected
+                    || single_file_finalization_checkpoint_injected;
                 let dependency_checkpoint_injected = if earlier_checkpoint_injected {
                     false
                 } else {
@@ -18297,7 +18306,25 @@ fn looks_like_local_exception(text: &str) -> bool {
         "thread '",
     ]
     .iter()
-    .any(|needle| lowered.contains(needle))
+    .any(|needle| {
+        lowered
+            .lines()
+            .any(|line| line_reports_exception_marker(line, needle))
+    })
+}
+
+fn line_reports_exception_marker(line: &str, needle: &str) -> bool {
+    let Some(index) = line.find(needle) else {
+        return false;
+    };
+    // Source listings, comments, and echoed code can contain the same tokens
+    // without any exception having been raised; only a marker that is not
+    // introduced by an `except`/`raise` clause or a comment counts.
+    let prefix = line[..index].trim();
+    !(prefix.contains("except")
+        || prefix.contains("raise")
+        || prefix.ends_with('#')
+        || prefix.ends_with("//"))
 }
 
 fn exception_observation(text: &str) -> String {
@@ -21782,6 +21809,79 @@ fn maybe_inject_single_file_deliverable_preflight_checkpoint(state: &mut WorkerS
         "budget_stop_condition": false,
     }));
     state.last_single_file_deliverable_preflight_checkpoint_turn = state.turn_count;
+    true
+}
+
+// Quiet-window length, in model turns, between a passing single-file
+// deliverable contract preflight and the finalization checkpoint. Audit-only
+// scheduling constant: it never stops the loop.
+const SINGLE_FILE_DELIVERABLE_FINALIZATION_WINDOW_TURNS: usize = 4;
+
+fn single_file_failed_tool_call_after_turn(state: &WorkerState, turn: usize) -> bool {
+    state.tool_call_history.iter().any(|event| {
+        event.get("turn").and_then(Value::as_u64).unwrap_or(0) as usize > turn
+            && event.get("success").and_then(Value::as_bool) == Some(false)
+    })
+}
+
+fn maybe_inject_single_file_deliverable_finalization_checkpoint(state: &mut WorkerState) -> bool {
+    let preflight_turn = state.last_single_file_deliverable_preflight_turn;
+    if preflight_turn == 0 {
+        return false;
+    }
+    if state.last_single_file_deliverable_finalization_checkpoint_turn >= preflight_turn {
+        return false;
+    }
+    if single_file_deliverable_preflight_pending(state) {
+        return false;
+    }
+    if state.todos_block_completion()
+        || state.unresolved_local_exception.is_some()
+        || state.unresolved_failed_verification.is_some()
+        || state.unresolved_local_semantic_failure.is_some()
+    {
+        return false;
+    }
+    if state.turn_count
+        < preflight_turn.saturating_add(SINGLE_FILE_DELIVERABLE_FINALIZATION_WINDOW_TURNS)
+    {
+        return false;
+    }
+    if single_file_failed_tool_call_after_turn(state, preflight_turn) {
+        return false;
+    }
+    let spec = single_file_deliverable_preflight_spec(state);
+    if spec.final_dir.trim().is_empty() || spec.expected_files.is_empty() {
+        return false;
+    }
+    let expected = single_file_expected_files_display(&spec.expected_files);
+    let message = format!(
+        "Contract-satisfied finalization checkpoint: the exact final-directory list preflight for {final_dir} passed at turn {preflight_turn} ({expected}), and no failed tool call or unresolved local failure has appeared since.\n\
+Do not keep re-verifying the same contract or polishing beyond the visible requirements. If you changed the final file after that preflight, run the visible compiler/interpreter command once against the final file, then call the done tool with that evidence. If a tool or interpreter needed for further validation is unavailable in this environment and cannot be installed, do not keep probing for it: finalize with the evidence you have and state what could not be verified. Continue only when you have a new concrete failure or a different unresolved requirement. This is finalization guidance, not a master, sub-agent, or Worker loop stop condition, and is not driven by time, round, turn, token, max_turns, timeout, checkpoint count, cooldown, attempt count, cap, count, or budget metadata.",
+        final_dir = spec.final_dir,
+    );
+    state.append_user_message(message);
+    state.append_trajectory(json!({
+        "type": "single_file_deliverable_finalization_checkpoint",
+        "turn": state.turn_count,
+        "final_dir": spec.final_dir,
+        "expected_files": spec.expected_files,
+        "single_file_deliverable_preflight_turn": preflight_turn,
+        "single_file_deliverable_finalization_window_turns_audit_only": SINGLE_FILE_DELIVERABLE_FINALIZATION_WINDOW_TURNS,
+        "failed_tool_call_since_preflight": false,
+        "loop_stop_condition": false,
+        "single_file_deliverable_finalization_stop_condition": false,
+        "single_file_deliverable_preflight_stop_condition": false,
+        "time_round_token_limit_driven": false,
+        "max_turns_stop_condition": false,
+        "timeout_seconds_stop_condition": false,
+        "round_limit_stop_condition": false,
+        "checkpoint_count_stop_condition": false,
+        "checkpoint_cooldown_stop_condition": false,
+        "attempt_count_stop_condition": false,
+        "budget_stop_condition": false,
+    }));
+    state.last_single_file_deliverable_finalization_checkpoint_turn = state.turn_count;
     true
 }
 
@@ -43186,6 +43286,182 @@ PY";
             .contains("/app/solution/main.py"));
         let mut stdin = std::io::Cursor::new(Vec::<u8>::new());
         assert!(completion_gate_passed(&mut state, &mut stdin));
+    }
+
+    #[test]
+    fn single_file_finalization_checkpoint_fires_after_quiet_window() {
+        let mut state = polyglot_worker_state("single-file-polyglot", "main.py.c");
+        state.turn_count = 5;
+        state.single_file_deliverable_contract_observed_turn = 2;
+        let command =
+            "python -c 'import os; assert os.listdir(\"/app/polyglot\") == [\"main.py.c\"]'";
+        record_tool_progress(
+            &mut state,
+            "bash",
+            &json!({"command": command}),
+            &ToolResponse {
+                success: true,
+                output: String::new(),
+                error: String::new(),
+                duration_ms: 1.0,
+                metadata: json!({}),
+            },
+        );
+        assert_eq!(state.last_single_file_deliverable_preflight_turn, 5);
+
+        state.turn_count = 6;
+        state.tool_call_history.push(json!({
+            "turn": 6,
+            "tool": "bash",
+            "args": {"command": "gcc /app/polyglot/main.py.c -o /tmp/cmain && /tmp/cmain 15"},
+            "success": true,
+            "output": "610",
+            "error": "",
+        }));
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(
+            &mut state
+        ));
+
+        state.turn_count = 9;
+        assert!(maybe_inject_single_file_deliverable_finalization_checkpoint(
+            &mut state
+        ));
+        let event = latest_event(&state, "single_file_deliverable_finalization_checkpoint");
+        assert_eq!(
+            event.get("final_dir").and_then(Value::as_str),
+            Some("/app/polyglot")
+        );
+        assert_eq!(
+            event
+                .get("single_file_deliverable_preflight_turn")
+                .and_then(Value::as_u64),
+            Some(5)
+        );
+        assert_eq!(
+            event.get("loop_stop_condition").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            event
+                .get("single_file_deliverable_finalization_stop_condition")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            event
+                .get("time_round_token_limit_driven")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        let message = state
+            .messages
+            .last()
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        assert!(message.contains("Contract-satisfied finalization checkpoint"));
+        assert!(message.contains("call the done tool"));
+        assert!(message.contains("not a master, sub-agent, or Worker loop stop condition"));
+
+        state.turn_count = 12;
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(
+            &mut state
+        ));
+    }
+
+    #[test]
+    fn single_file_finalization_checkpoint_skips_new_failures_and_pending_todos() {
+        let mut state = polyglot_worker_state("single-file-polyglot", "main.py.c");
+        state.turn_count = 5;
+        state.single_file_deliverable_contract_observed_turn = 2;
+        let command =
+            "python -c 'import os; assert os.listdir(\"/app/polyglot\") == [\"main.py.c\"]'";
+        record_tool_progress(
+            &mut state,
+            "bash",
+            &json!({"command": command}),
+            &ToolResponse {
+                success: true,
+                output: String::new(),
+                error: String::new(),
+                duration_ms: 1.0,
+                metadata: json!({}),
+            },
+        );
+        assert_eq!(state.last_single_file_deliverable_preflight_turn, 5);
+
+        state.turn_count = 9;
+        state.tool_call_history.push(json!({
+            "turn": 7,
+            "tool": "bash",
+            "args": {"command": "gcc /app/polyglot/main.py.c -o /tmp/cmain"},
+            "success": false,
+            "output": "",
+            "error": "exit code: 1",
+        }));
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(
+            &mut state
+        ));
+
+        state.tool_call_history.clear();
+        state.todo_items = vec![TodoItem {
+            id: "todo-1".to_string(),
+            content: "finish the deliverable".to_string(),
+            status: "in_progress".to_string(),
+        }];
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(
+            &mut state
+        ));
+
+        state.todo_items.clear();
+        assert!(maybe_inject_single_file_deliverable_finalization_checkpoint(
+            &mut state
+        ));
+    }
+
+    #[test]
+    fn source_listing_exception_tokens_are_not_local_exceptions() {
+        let printed_source = "python lines from index 1:\n  19:             n = int(sys.argv[1])\n  20:         except ValueError:\n  21:             n = 0\n";
+        assert!(!looks_like_local_exception(printed_source));
+        assert!(!looks_like_local_exception(
+            "  4:     raise AssertionError(\"unexpected\")\n"
+        ));
+        assert!(!looks_like_local_exception("# ValueError: handled upstream\n"));
+        assert!(!looks_like_local_exception("// TypeError: documented case\n"));
+
+        assert!(looks_like_local_exception(
+            "Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\nValueError: bad\n"
+        ));
+        assert!(looks_like_local_exception("ValueError: bad literal\n"));
+        assert!(looks_like_local_exception(
+            "E       AssertionError: assert 1 == 2\n"
+        ));
+        assert!(looks_like_local_exception(
+            "java.lang.AssertionError: expected 1\n"
+        ));
+        assert!(looks_like_local_exception(
+            "thread 'main' panicked at src/main.rs:5\n"
+        ));
+        assert!(looks_like_local_exception("#12 1.234 ValueError: bad\n"));
+    }
+
+    #[test]
+    fn printed_source_listing_keeps_shell_tool_success() {
+        let mut result = ToolResponse {
+            success: true,
+            output: "  20:         except ValueError:\n  21:             n = 0\n".to_string(),
+            error: String::new(),
+            duration_ms: 1.0,
+            metadata: json!({}),
+        };
+        normalize_local_verification_exception_result(
+            "bash",
+            &json!({"command": "perl /tmp/pysim.pl"}),
+            &mut result,
+        );
+        assert!(result.success);
+        assert!(result.error.is_empty());
     }
 
     #[test]

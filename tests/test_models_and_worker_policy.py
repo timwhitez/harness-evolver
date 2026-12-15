@@ -1943,6 +1943,136 @@ def test_worker_requires_single_file_deliverable_preflight_before_done(monkeypat
     )
 
 
+def _single_file_finalization_responses(preflight_command: str, failing_fragment: str = ""):
+    recheck_commands = [
+        "gcc /app/polyglot/main.py.c -o /tmp/cmain && /tmp/cmain 15",
+        f"/tmp/cmain 20{failing_fragment}",
+        "/tmp/cmain 30",
+        "ls -A /app/polyglot",
+    ]
+    responses = [
+        _tool_call_response(
+            [_tool_call("call-final-preflight", "bash", {"command": preflight_command})]
+        )
+    ]
+    for index, command in enumerate(recheck_commands):
+        responses.append(
+            _tool_call_response(
+                [_tool_call(f"call-final-recheck-{index}", "bash", {"command": command})]
+            )
+        )
+    responses.append(_done_response())
+    return responses
+
+
+def test_worker_injects_single_file_deliverable_finalization_checkpoint(monkeypatch):
+    observed_messages = []
+    manifest = (
+        Path(__file__).resolve().parents[1]
+        / "crates"
+        / "hl-worker-core"
+        / "Cargo.toml"
+    )
+    preflight_command = (
+        "python -c 'import os; assert os.listdir(\"/app/polyglot\") == [\"main.py.c\"]'"
+    )
+    responses = _single_file_finalization_responses(preflight_command)
+
+    def fake_completion(**kwargs):
+        observed_messages.append(kwargs["messages"])
+        return _next_scripted_response(responses)
+
+    monkeypatch.setattr("bench.agent.litellm.completion", fake_completion)
+    agent = HLAgent()
+    monkeypatch.setattr(
+        agent,
+        "_rust_worker_command",
+        lambda: ["cargo", "+stable", "run", "--quiet", "--manifest-path", str(manifest), "--"],
+    )
+    agent.tool_registry.unregister("bash")
+    agent.tool_registry.register(_StaticTool("bash", True, "main.py.c\n"))
+
+    result = agent.run(
+        "Create a C/Python polyglot in /app/polyglot/main.py.c contained in a single file.",
+        {"task_id": "single-file-polyglot"},
+    )
+
+    assert result.status == TrialStatus.UNVERIFIED
+    assert [call["tool"] for call in _model_loop_tool_calls(result)] == ["bash"] * 5 + ["done"]
+    checkpoint_messages = _observed_user_messages_containing(
+        observed_messages, "Contract-satisfied finalization checkpoint"
+    )
+    assert checkpoint_messages
+    checkpoint = checkpoint_messages[0]
+    assert "/app/polyglot" in checkpoint
+    assert "main.py.c" in checkpoint
+    assert "call the done tool" in checkpoint
+    assert "not a master, sub-agent, or Worker loop stop condition" in checkpoint
+    event = next(
+        event
+        for event in result.trajectory
+        if event["type"] == "single_file_deliverable_finalization_checkpoint"
+    )
+    assert event["final_dir"] == "/app/polyglot"
+    assert event["expected_files"] == ["main.py.c"]
+    assert event["single_file_deliverable_preflight_turn"] >= 1
+    assert event["failed_tool_call_since_preflight"] is False
+    assert event["loop_stop_condition"] is False
+    assert event["single_file_deliverable_finalization_stop_condition"] is False
+    assert event["single_file_deliverable_preflight_stop_condition"] is False
+    assert event["time_round_token_limit_driven"] is False
+    assert event["max_turns_stop_condition"] is False
+    assert event["timeout_seconds_stop_condition"] is False
+    assert event["round_limit_stop_condition"] is False
+
+
+def test_worker_skips_single_file_finalization_checkpoint_after_new_failure(monkeypatch):
+    observed_messages = []
+    manifest = (
+        Path(__file__).resolve().parents[1]
+        / "crates"
+        / "hl-worker-core"
+        / "Cargo.toml"
+    )
+    preflight_command = (
+        "python -c 'import os; assert os.listdir(\"/app/polyglot\") == [\"main.py.c\"]'"
+    )
+    responses = _single_file_finalization_responses(
+        preflight_command, failing_fragment=" && false"
+    )
+
+    def fake_completion(**kwargs):
+        observed_messages.append(kwargs["messages"])
+        return _next_scripted_response(responses)
+
+    monkeypatch.setattr("bench.agent.litellm.completion", fake_completion)
+    agent = HLAgent()
+    monkeypatch.setattr(
+        agent,
+        "_rust_worker_command",
+        lambda: ["cargo", "+stable", "run", "--quiet", "--manifest-path", str(manifest), "--"],
+    )
+    agent.tool_registry.unregister("bash")
+    agent.tool_registry.register(
+        _CommandSensitiveTool("bash", "main.py.c\n", "&& false")
+    )
+
+    result = agent.run(
+        "Create a C/Python polyglot in /app/polyglot/main.py.c contained in a single file.",
+        {"task_id": "single-file-polyglot"},
+    )
+
+    assert result.status == TrialStatus.UNVERIFIED
+    assert not _observed_user_messages_containing(
+        observed_messages, "Contract-satisfied finalization checkpoint"
+    )
+    assert not [
+        event
+        for event in result.trajectory
+        if event["type"] == "single_file_deliverable_finalization_checkpoint"
+    ]
+
+
 def test_worker_injects_deliverable_size_cap_checkpoint(monkeypatch):
     observed_messages = []
     manifest = (
@@ -13220,6 +13350,27 @@ class _StaticTool:
 
     def _timed_execute(self, **kwargs):
         return self.execute(**kwargs)
+
+
+class _CommandSensitiveTool(_StaticTool):
+    """Static tool whose success depends on the requested command text."""
+
+    def __init__(self, name: str, output: str, failing_command_fragment: str):
+        super().__init__(name, True, output)
+        self.failing_command_fragment = failing_command_fragment
+
+    def execute(self, **kwargs):
+        from harness.tools.base import ToolResult
+
+        command = str(kwargs.get("command") or "")
+        if self.failing_command_fragment and self.failing_command_fragment in command:
+            return ToolResult(
+                success=False,
+                output="",
+                error="exit code: 1",
+                metadata={},
+            )
+        return super().execute(**kwargs)
 
 
 class _RecordingTool:
