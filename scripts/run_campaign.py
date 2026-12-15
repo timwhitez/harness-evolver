@@ -11438,69 +11438,37 @@ def _regression_verified_full_evidence(
 
     from hl.model_scope import model_scope_matches
 
-    non_null_receipt_paths = [p for p in receipt_paths if p is not None]
-    existing_receipt_paths = [p for p in non_null_receipt_paths if p.exists()]
-    if existing_receipt_paths and len(existing_receipt_paths) < len(non_null_receipt_paths):
-        # Partial receipts across multi-part regression (e.g. post + holdout):
-        # refuse to pass when one expected receipt file is missing.
+    if len(receipt_paths) != len(results) or len(set(receipt_paths)) != len(results) or not model_scope:
         return False
-
-    parsed_receipts: list[dict[str, Any]] = []
-    for receipt_path in existing_receipt_paths:
+    total_matched = 0
+    for receipt_path in receipt_paths:
+        if receipt_path is None:
+            return False
         try:
-            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeError):
             return False
-        if not isinstance(payload, dict):
+        if not isinstance(receipt, dict):
             return False
-        parsed_receipts.append(payload)
-
-    if parsed_receipts:
-        total_matched = 0
-        for receipt in parsed_receipts:
-            if receipt.get("lane") != "full" or receipt.get("returncode") != 0:
-                return False
-            receipt_scope = str(receipt.get("model_scope") or "").strip()
-            if model_scope:
-                if not receipt_scope or not model_scope_matches(receipt_scope, model_scope):
-                    return False
-            if (
-                receipt.get("project_tests_ran") is not True
-                or receipt.get("project_tests_passed") is not True
-            ):
-                return False
-            raw_matched = receipt.get("matched_snapshots")
-            raw_verified = receipt.get("snapshots_verified")
-            if type(raw_matched) is int:
-                if raw_matched < 0:
-                    return False
-                if raw_matched > 0:
-                    if raw_verified is not True or receipt.get("no_comparable_snapshots") is True:
-                        return False
-                    total_matched += raw_matched
-            elif type(raw_verified) is int:
-                if raw_verified > 0 and receipt.get("no_comparable_snapshots") is not True:
-                    total_matched += raw_verified
-            else:
-                return False
-        return total_matched > 0
-
-    for res in results:
-        lowered = (res.stdout or "").lower()
-        if "no regression snapshots found" in lowered or "no comparable" in lowered:
+        if receipt.get("lane") != "full" or type(receipt.get("returncode")) is not int or receipt["returncode"] != 0:
             return False
-    if not hasattr(memory, "list_regression_snapshots"):
-        return False
-    try:
-        snapshots = memory.list_regression_snapshots(model_scope=model_scope)
-    except Exception:
-        return False
-    stable = [
-        snap
-        for snap in snapshots
-        if str(getattr(snap, "validation_status", "stable") or "stable") == "stable"
-    ]
-    return len(stable) > 0
+        receipt_scope = str(receipt.get("model_scope") or "").strip()
+        if not receipt_scope or not model_scope_matches(receipt_scope, model_scope):
+            return False
+        if (
+            receipt.get("project_tests_ran") is not True
+            or receipt.get("project_tests_passed") is not True
+        ):
+            return False
+        matched = receipt.get("matched_snapshots")
+        if type(matched) is not int or matched < 0:
+            return False
+        if receipt.get("snapshots_verified") is not (matched > 0):
+            return False
+        if receipt.get("no_comparable_snapshots") is not (matched == 0):
+            return False
+        total_matched += matched
+    return total_matched > 0
 
 
 def _resolve_submit_job_dir(

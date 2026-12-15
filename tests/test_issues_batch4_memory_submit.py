@@ -490,11 +490,12 @@ def test_issue_198_multitask_separate_jobs_fail_explicitly_without_best_job_dir(
 
 
 @pytest.mark.parametrize(
-    ("has_snapshot", "pre_rc", "lane", "expected_passed"),
+    ("has_snapshot", "pre_rc", "lane", "expected_passed", "write_receipt"),
     [
-        (True, 0, "full", True),
-        (False, 0, "full", False),
-        (True, 0, "smoke", False),
+        (True, 0, "full", True, True),
+        (True, 0, "full", False, False),
+        (False, 0, "full", False, True),
+        (True, 0, "smoke", False, False),
     ],
 )
 def test_issue_199_no_patch_iteration_full_regression_evidence(
@@ -504,6 +505,7 @@ def test_issue_199_no_patch_iteration_full_regression_evidence(
     pre_rc,
     lane,
     expected_passed,
+    write_receipt,
 ):
     memory_path = tmp_path / "trials"
     memory = FileSystemMemory(base_path=str(memory_path))
@@ -526,6 +528,14 @@ def test_issue_199_no_patch_iteration_full_regression_evidence(
 
     def fake_run_regression(argv):
         reg_calls.append(list(argv))
+        if write_receipt:
+            receipt = Path(argv[argv.index("--receipt-path") + 1])
+            receipt.write_text(json.dumps({
+                "lane": lane, "returncode": pre_rc, "model_scope": scope,
+                "matched_snapshots": int(has_snapshot), "snapshots_verified": has_snapshot,
+                "no_comparable_snapshots": not has_snapshot,
+                "project_tests_ran": True, "project_tests_passed": True,
+            }))
         return run_campaign.RegressionRunResult(returncode=pre_rc, failed_tasks=[], stdout="ok")
 
     captured_submit: list[bool] = []
@@ -651,6 +661,16 @@ def test_issue_199_regression_verified_full_evidence_rejects_no_snapshots_receip
         )
         is True
     )
+    assert not run_campaign._regression_verified_full_evidence(
+        [res, res], receipt_paths=[receipt, receipt], lane="full", memory=memory, model_scope=scope,
+    )
+    valid = json.loads(receipt.read_text())
+    for invalid in ({"returncode": False}, {"matched_snapshots": "2", "snapshots_verified": 2}):
+        receipt.write_text(json.dumps({**valid, **invalid}))
+        assert not run_campaign._regression_verified_full_evidence(
+            [res], receipt_paths=[receipt], lane="full", memory=memory, model_scope=scope,
+        )
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -233,7 +233,11 @@ def test_issue_176_packet_bound_rollback_targets_exact_diff_and_detects_conflict
         review=PatchReviewResult(accepted=True, changed_files=["harness/y.py"]),
     )
 
+    assert not engine.rollback_accepted(packet_id="codex_packet_P", diff_path=diff_q)
     engine._accepted_run_stack.extend([run_p, run_q])
+    assert not engine.rollback_accepted(packet_id="codex_packet_P", diff_path=diff_q)
+    assert engine._accepted_run_stack == [run_p, run_q]
+    assert file_y.exists()
     memory = FileSystemMemory(base_path=str(tmp_path / "trials"))
     loop = SimpleNamespace(system=SimpleNamespace(update_engine=engine, patch_count=2))
     summary_p = SimpleNamespace(
@@ -468,6 +472,9 @@ def test_issue_178_valid_reward_txt_and_invalid_reward_txt(tmp_path: Path) -> No
     attempt = _attempt("example-task__1", 0.0)
     attempt["verifier_result"] = {"rewards": {}}
     _write_job(job_ok, [attempt])
+    missing = HarborRunner().parse_job_dir(job_ok, task_id="example-task")
+    assert not missing.verified
+    assert missing.metadata["invalid_verifier_reward"] is True
     verifier_dir = job_ok / "example-task__1" / "verifier"
     verifier_dir.mkdir(parents=True)
     (verifier_dir / "reward.txt").write_text("1.0\n", encoding="utf-8")

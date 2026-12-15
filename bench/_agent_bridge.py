@@ -279,7 +279,6 @@ class HLAgent:
 
     def _prepare_task_todo_store(self, task_context: dict[str, Any]) -> None:
         current_task_id = str(task_context.get("task_id") or "unknown")
-        previous_store = self.todo_store
         current_snapshot = tuple(
             (item.id, item.content, item.status) for item in self.todo_store.items
         )
@@ -311,24 +310,12 @@ class HLAgent:
         initial_direct_prepopulated = (
             self._last_task_id is None and bool(self.todo_store.items)
         )
-        if not switching_tasks and not caller_prepopulated and not initial_direct_prepopulated:
-            for tool_name in ("todo_read", "todo_write"):
-                tool = self.tool_registry.get(tool_name)
-                tool_store = getattr(tool, "store", None) if tool is not None else None
-                if tool_store is not None and tool_store is not self.todo_store:
-                    self.todo_store = tool_store
-                    break
-
-        for tool_name in ("todo_read", "todo_write"):
-            tool = self.tool_registry.get(tool_name)
-            if tool is None or not hasattr(tool, "store"):
-                continue
-            if (
-                switching_tasks
-                or caller_prepopulated
-                or initial_direct_prepopulated
-                or getattr(tool, "store", None) is previous_store
-            ):
+        tools = [self.tool_registry.get(name) for name in ("todo_read", "todo_write")]
+        stores = [tool.store for tool in tools if getattr(tool, "store", None) is not None]
+        if stores and not switching_tasks and not caller_prepopulated and not initial_direct_prepopulated:
+            self.todo_store = max(stores, key=lambda store: (store.has_blocking_items(), bool(store.items)))
+        for tool in tools:
+            if hasattr(tool, "store"):
                 tool.store = self.todo_store
         self._bound_todo_store_id = id(self.todo_store)
 

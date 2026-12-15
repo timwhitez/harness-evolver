@@ -688,6 +688,11 @@ class CodexUpdateEngine(UpdateEngine):
         target_diff_raw = str(diff_path or "").strip()
         target_diff_key = self._normalized_diff_key(target_diff_raw)
 
+        if target_packet_id and target_diff_key is not None:
+            parent = target_diff_key.parent.name
+            if parent.startswith("codex_packet_") and parent != target_packet_id:
+                return False
+
         if not target_packet_id and not target_diff_raw:
             return self.rollback_last_accepted()
 

@@ -30,7 +30,8 @@ from harness.context.trajectory_pack import (
     replay_archived_trial_directory,
 )
 from harness.tools.registry import ToolRegistry
-from harness.tools.todo import TodoStore
+from harness.tools.done import DoneTool
+from harness.tools.todo import TodoReadTool, TodoStore, TodoWriteTool
 from hl.loop import HLLoop
 from hl.memory import FileSystemMemory
 from hl.types import TaskDifficulty, TaskDomain, TrialResult, TrialStatus
@@ -422,6 +423,30 @@ def test_issue_182_todo_schema_mismatch_rejected_and_pending_blocks_done(
 # ---------------------------------------------------------------------------
 # Issue #183: Reusing HLAgent isolates default todo store across tasks
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_issue_183_independent_todo_tools_share_pending_items(monkeypatch, preloaded):
+    registry = ToolRegistry()
+    reader, writer = TodoReadTool(), TodoWriteTool()
+    for tool in (reader, writer, DoneTool()):
+        registry.register(tool)
+    pending = [{"content": "finish", "status": "pending"}]
+    if preloaded:
+        writer.store.replace(pending)
+    calls = iter([
+        *([] if preloaded else [_tool_call_response([_tool_call("w", "todo_write", {"items": pending})])]),
+        _tool_call_response([_tool_call("r", "todo_read", {})]),
+        _tool_call_response([_tool_call("d", "done", {"summary": "premature"})]),
+        _tool_call_response([_tool_call("c", "todo_write", {"items": [{"content": "finish", "status": "completed"}]})]),
+        _tool_call_response([_tool_call("f", "done", {"summary": "finished"})]),
+    ])
+    monkeypatch.setattr("litellm.completion", lambda **_: next(calls))
+    agent = HLAgent(tool_registry=registry)
+    result = agent.run("Complete checklist", {"task_id": "todo-test"})
+    assert reader.store is writer.store is agent.todo_store
+    assert "pending" in next(c["output"] for c in result.tool_calls if c["tool"] == "todo_read")
+    assert writer.store.items[0].status == "completed"
 
 
 def test_issue_183_reused_hlagent_isolates_todos_across_tasks_and_supports_recovery(

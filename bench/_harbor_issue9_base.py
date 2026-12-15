@@ -2483,7 +2483,7 @@ class HarborRunner:
                     return 0.0, False, text, verifier_logs, err
                 assert parsed is not None
                 return parsed, True, text, verifier_logs, ""
-        return 0.0, True, "", verifier_logs, ""
+        return 0.0, False, "", verifier_logs, "Missing Harbor verifier reward"
 
     def _score_from_harbor_trial(
         self, trial: dict[str, Any], job_path: Path
