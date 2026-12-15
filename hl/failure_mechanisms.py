@@ -357,7 +357,6 @@ def failure_mechanisms_for_trial(trial: Any) -> list[FailureMechanism]:
 
     task_id = str(getattr(trial, "task_id", "") or "")
     text = _trial_text(trial)
-    verifier_text = _trial_verifier_text(trial)
     mechanisms: list[FailureMechanism] = []
     dependency_loop_evidence = _dependency_loop_evidence_without_deliverable_progress(
         trial,
@@ -1214,12 +1213,8 @@ def failure_mechanisms_for_trial(trial: Any) -> list[FailureMechanism]:
                 task_id=task_id,
             )
         )
-    if _has_vm_service_readiness_failure(verifier_text):
-        source = (
-            _normalize_escaped_trace_text(verifier_text)
-            if "\\n" in verifier_text
-            else verifier_text
-        )
+    if _has_vm_service_readiness_failure(text):
+        source = _normalize_escaped_trace_text(text) if "\\n" in text else text
         requirement_detail = ", ".join(_vm_service_requirements(source))
         if not requirement_detail:
             requirement_detail = "the verifier-exposed VM service contract"
@@ -1590,25 +1585,6 @@ def _trial_text(trial: Any) -> str:
     )
     return "\n".join(
         part for part in (verifier_text, sanitized_worker_text) if part
-    )
-
-
-def _trial_verifier_text(trial: Any) -> str:
-    """Return verifier/harness-recorded evidence without Worker-authored text.
-
-    Verifier contract mechanisms describe what the verifier asserts. Worker
-    commands, scripts, and tool output must not be able to manufacture that
-    attribution (for example a start script that mentions telnet, or an
-    unrelated probe reporting "No such file or directory").
-    """
-
-    metadata = getattr(trial, "metadata", None)
-    parts: list[str] = [str(getattr(trial, "verifier_output", "") or "")]
-    if isinstance(metadata, dict):
-        parts.append(str(metadata.get("verifier_logs") or ""))
-    parts.extend(str(item) for item in (getattr(trial, "error_log", []) or []))
-    return _sanitize_mechanism_text(
-        "\n".join(part for part in parts if part)
     )
 
 
