@@ -493,14 +493,6 @@ def main() -> int:
                 result.metadata["regression_check"] = True
                 result.metadata["regression_lane"] = args.lane
             memory.record_trial(result)
-            if hasattr(memory, "record_regression_run"):
-                memory.record_regression_run(
-                    snapshot.task_id,
-                    result,
-                    model_scope=model_scope,
-                    dataset_path=args.path,
-                    task_resolver=task_resolver,
-                )
             validation = memory.diagnose_snapshot_validation(
                 snapshot,
                 result,
@@ -508,6 +500,16 @@ def main() -> int:
                 task_resolver=task_resolver,
                 expected_model_scope=model_scope,
             )
+            # An unrelated receipt must not mark this snapshot unstable on restart.
+            comparable = validation.passed or validation.failure_kind == "verifier_failed"
+            if comparable and hasattr(memory, "record_regression_run"):
+                memory.record_regression_run(
+                    snapshot.task_id,
+                    result,
+                    model_scope=model_scope,
+                    dataset_path=args.path,
+                    task_resolver=task_resolver,
+                )
             if not validation.passed:
                 failed.append((snapshot.task_id, validation))
 

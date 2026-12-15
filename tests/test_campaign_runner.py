@@ -9484,10 +9484,14 @@ def test_mark_codex_update_rolled_back_removes_active_accepted_marker():
 def test_parse_regression_failed_tasks_from_cli_output():
     stdout = 'Regression lane smoke passed for 3 snapshot(s).\nRegressions detected:\n- fix-code-vulnerability\n- build-pov-ray\n'
 
+    stdout += "- large-scale-text-editing [verifier_failed]: verifier failed (status=timeout, verified=True, score=0.0)\n"
     assert _parse_regression_failed_tasks(stdout) == [
         "fix-code-vulnerability",
         "build-pov-ray",
+        "large-scale-text-editing",
     ]
+    assert _parse_regression_failed_tasks(stdout + "- other [model_route_mismatch]: A != B\n") == []
+    assert _parse_regression_failed_tasks(stdout.replace("verified=True", "verified=False")) == []
 
 
 def test_baseline_pre_regression_retry_pass_records_transient_event(tmp_path, monkeypatch):
@@ -9600,7 +9604,8 @@ def test_baseline_pre_regression_failure_quarantines_without_retry_by_default(
     assert memory.lessons
 
 
-def test_baseline_pre_regression_retry_failure_quarantines_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retry_tasks", [["task-a"], ["other"], []])
+def test_baseline_pre_regression_retry_failure_quarantines_snapshot(tmp_path, monkeypatch, retry_tasks):
     class Memory:
         def __init__(self):
             self.invalidated = []
@@ -9614,7 +9619,7 @@ def test_baseline_pre_regression_retry_failure_quarantines_snapshot(tmp_path, mo
             self.lessons.append((component, lesson))
 
     def fake_run_regression(argv):
-        return RegressionRunResult(returncode=1, failed_tasks=["task-a"])
+        return RegressionRunResult(returncode=1, failed_tasks=retry_tasks)
 
     monkeypatch.setattr(
         "scripts.run_campaign._run_regression",
@@ -9635,6 +9640,10 @@ def test_baseline_pre_regression_retry_failure_quarantines_snapshot(tmp_path, mo
         reason="pre-regression failed",
     )
 
+    if retry_tasks != ["task-a"]:
+        assert recovered is False
+        assert not memory.invalidated
+        return
     assert recovered is True
     assert memory.invalidated == [
         (

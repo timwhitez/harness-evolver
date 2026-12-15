@@ -940,7 +940,7 @@ class FileSystemMemory(MemoryStore):
 
         # 3. Verifier / score check
         if not (result.verified and result.score >= 1.0):
-            failure_kinds.append("verifier_failed")
+            failure_kinds.append("verifier_failed" if result.verified else "unverified_receipt")
             reasons.append(
                 f"verifier failed (status={result.status.value}, "
                 f"verified={result.verified}, score={result.score})"

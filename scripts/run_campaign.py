@@ -5918,7 +5918,11 @@ def _parse_regression_failed_tasks(stdout: str) -> list[str]:
             continue
         if in_failures:
             if line.startswith("- "):
-                failed.append(line[2:].strip())
+                # regression_check emits "- task [failure_kind]: detail" or a bare task.
+                task_id, _, detail = line[2:].partition(" [")
+                if detail and (not detail.startswith("verifier_failed]:") or "verified=False" in detail):
+                    return []  # An incomparable receipt cannot establish baseline instability.
+                failed.append(task_id.strip())
                 continue
             if line:
                 break
@@ -10671,6 +10675,8 @@ def _recover_from_baseline_pre_regression_failure(
             if retry.returncode == 0:
                 retry_passed.append(task_id)
                 continue
+            if retry.failed_tasks != [task_id]:
+                return False
             retry_exit_code = retry.returncode
             quarantine_reason = (
                 f"{reason}; targeted retry also failed with exit code "

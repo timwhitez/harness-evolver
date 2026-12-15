@@ -1042,6 +1042,7 @@ roles:
             ("portless_vs_port_route_mismatch", "model_route_mismatch", "task_identity_mismatch"),
             ("missing_route_identity", "model_route_missing", "task_identity_mismatch"),
             ("failing_verifier", "verifier_failed", "task_identity_mismatch"),
+            ("unverified", "unverified_receipt", "verifier_failed"),
         ],
     )
     def test_cli_rejects_ambiguous_mismatched_missing_and_failing_receipts_with_distinct_errors(
@@ -1172,7 +1173,7 @@ roles:
                 task_difficulty=TaskDifficulty.EASY,
                 status=TrialStatus.FAILED,
                 score=0.0,
-                verified=True,
+                verified=case != "unverified",
                 metadata={"model_config": route_cfg},
             )
 
@@ -1209,6 +1210,8 @@ roles:
         assert exit_code == 1
         assert expected_kind in combined_output
         assert expected_absent_kind not in combined_output
+        snapshot = memory.get_regression_snapshot(snap_task_id, model_scope=scope)
+        assert snapshot.regression_runs == (1 if expected_kind == "verifier_failed" else 0)
 
 
 class TestRegressionSignalCleanup:
