@@ -260,29 +260,32 @@ if [[ -z "$CAMPAIGN_ID" ]]; then
   CAMPAIGN_ID="hl-$(date -u +%Y%m%d-%H%M%S)"
 fi
 
-# Resolve memory-path and campaign-id if overridden in EXTRA_ARGS for log placement
+# Apply passthrough overrides before preflight and log placement.
 MEMORY_PATH_DIR="$REPO_ROOT/trials"
 for ((idx = 0; idx < ${#EXTRA_ARGS[@]}; idx++)); do
   arg="${EXTRA_ARGS[$idx]}"
-  if [[ "$arg" == "--memory-path" && $((idx + 1)) -lt ${#EXTRA_ARGS[@]} ]]; then
-    MEMORY_PATH_DIR="${EXTRA_ARGS[$((idx + 1))]}"
-  elif [[ "$arg" == --memory-path=* ]]; then
-    MEMORY_PATH_DIR="${arg#--memory-path=}"
-  elif [[ "$arg" == "--campaign-id" && $((idx + 1)) -lt ${#EXTRA_ARGS[@]} ]]; then
-    CAMPAIGN_ID="${EXTRA_ARGS[$((idx + 1))]}"
-  elif [[ "$arg" == --campaign-id=* ]]; then
-    CAMPAIGN_ID="${arg#--campaign-id=}"
+  if [[ "$arg" == *=* ]]; then
+    value="${arg#*=}"
+  else
+    value="${EXTRA_ARGS[$((idx + 1))]:-}"
   fi
+  case "${arg%%=*}" in
+    --memory-path) MEMORY_PATH_DIR="$value" ;;
+    --campaign-id) CAMPAIGN_ID="$value" ;;
+    --min-free-disk-gb) MIN_FREE_DISK_GB="$value" ;;
+    --max-disk-used-pct) MAX_DISK_USED_PCT="$value" ;;
+  esac
 done
 
 # Preflight: Disk space on /
 check_disk_preflight() {
-  local df_line avail_bytes used_pct_raw used_pct free_gib
-  df_line="$(df -PB1 / | awk 'NR==2 {print $4, $5}')"
-  avail_bytes="$(awk '{print $1}' <<<"$df_line")"
-  used_pct_raw="$(awk '{print $2}' <<<"$df_line")"
-  used_pct="${used_pct_raw%%%}"
-  free_gib="$(awk -v b="$avail_bytes" 'BEGIN {printf "%.2f", b / (1024*1024*1024)}')"
+  local used_pct free_gib
+  if awk -v min="$MIN_FREE_DISK_GB" 'BEGIN {exit !(min == 0)}'; then
+    return 0
+  fi
+  read -r free_gib used_pct < <(df -PB1 / | awk 'NR==2 {
+    printf "%.15g %.15g\n", $4 / (1024*1024*1024), 100 * $3 / ($3 + $4)
+  }')
 
   if awk -v free="$free_gib" -v min="$MIN_FREE_DISK_GB" 'BEGIN {exit !(free < min)}'; then
     log_err "root filesystem / has ${free_gib} GiB free (< ${MIN_FREE_DISK_GB} GiB required)"
@@ -508,6 +511,7 @@ CMD+=(
   --yes
   --docker-cleanup-between-rounds
   --min-free-disk-gb "$MIN_FREE_DISK_GB"
+  --max-disk-used-pct "$MAX_DISK_USED_PCT"
   --goal-token-budget 0
   --goal-wall-time-budget-seconds 0
   --disable-patience

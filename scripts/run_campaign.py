@@ -628,9 +628,15 @@ def main() -> int:
         default=0.0,
         help=(
             "Minimum free disk space in GiB required before starting each "
-            "round in non-dry-run mode (also enforces <= 92%% filesystem "
-            "usage when enabled). Disabled by default (0); pass > 0 to enable."
+            "round in non-dry-run mode (also enforces the filesystem "
+            "usage limit when enabled). Disabled by default (0); pass > 0 to enable."
         ),
+    )
+    parser.add_argument(
+        "--max-disk-used-pct",
+        type=float,
+        default=92.0,
+        help="Maximum filesystem usage percentage when --min-free-disk-gb is enabled.",
     )
     parser.add_argument(
         "--docker-cleanup-between-rounds",
@@ -666,6 +672,8 @@ def main() -> int:
 
     trials_config = _load_trials_config(Path(args.trials_config))
     _apply_execution_defaults(args, parser)
+    if not 0 < args.max_disk_used_pct <= 100:
+        parser.error("--max-disk-used-pct must be greater than 0 and at most 100")
     if not math.isfinite(args.min_free_disk_gb) or args.min_free_disk_gb < 0:
         parser.error("--min-free-disk-gb must be a finite number >= 0 (use 0 to disable)")
     requested_duration_seconds = _parse_duration_seconds(args.duration, parser)
@@ -714,12 +722,12 @@ def main() -> int:
         trials_config,
         parser,
     )
-    _ensure_task_rotation_state(campaign_state, campaign_tasks, task_rotation)
     task_rotation["task_costs"] = _task_duration_costs(
         memory,
         campaign_tasks,
         campaign_state=campaign_state,
     )
+    _ensure_task_rotation_state(campaign_state, campaign_tasks, task_rotation)
     all_pending_tasks = _pending_campaign_tasks(campaign_tasks, campaign_state)
     tasks = _iteration_tasks(
         campaign_tasks=campaign_tasks,
@@ -796,6 +804,7 @@ def main() -> int:
                         and requested_duration_seconds > 0
                     ),
                     "min_free_disk_gb": args.min_free_disk_gb,
+                    "max_disk_used_pct": args.max_disk_used_pct,
                     "docker_cleanup_between_rounds": bool(
                         args.docker_cleanup_between_rounds
                     ),
@@ -1026,6 +1035,7 @@ def main() -> int:
             disk_check = _check_disk_space_guardrail(
                 memory_path,
                 min_free_gb=args.min_free_disk_gb,
+                max_used_percent=args.max_disk_used_pct,
             )
             if not disk_check["ok"]:
                 campaign_state.setdefault("resource_guardrail_events", []).append(

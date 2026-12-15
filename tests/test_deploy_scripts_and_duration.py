@@ -574,7 +574,7 @@ def test_disk_space_guardrail_unit_and_campaign_stop(monkeypatch, tmp_path, caps
     memory_path = _setup_inprocess_campaign_mocks(
         monkeypatch,
         tmp_path,
-        extra_argv=["--iterations", "3", "--min-free-disk-gb", "25"],
+        extra_argv=["--iterations", "3", "--min-free-disk-gb", "5", "--max-disk-used-pct", "89"],
         on_run_iteration=should_not_run,
     )
     exit_code = run_campaign.main()
@@ -815,7 +815,7 @@ def test_run_hl_sh_is_executable_and_validates_args():
 
 def test_run_hl_sh_dry_run_all_three_modes_and_resource_guardrails(tmp_path):
     # Mode 1: Default unlimited (iterations=0, duration=None, token/wall-time budgets cleared)
-    unlimited = _run_hl_dry_run(tmp_path, [])
+    unlimited = _run_hl_dry_run(tmp_path, [], extra_env={"HL_MAX_DISK_USED_PCT": "95"})
     assert unlimited.returncode == 0, unlimited.stderr
     payload_unlimited = json.loads(unlimited.stdout)
     assert payload_unlimited["iterations_requested_audit"] == 0
@@ -825,6 +825,7 @@ def test_run_hl_sh_dry_run_all_three_modes_and_resource_guardrails(tmp_path):
     assert payload_unlimited["codex_update"] is True
     assert payload_unlimited["docker_cleanup_between_rounds"] is True
     assert payload_unlimited["min_free_disk_gb"] == 25.0
+    assert payload_unlimited["max_disk_used_pct"] == 95.0
     assert payload_unlimited["round_task_concurrency"] == 1
     assert payload_unlimited["task_rotation"]["enabled"] is True
     assert len(payload_unlimited["pending_tasks"]) == 5
@@ -871,6 +872,19 @@ def test_run_hl_sh_dry_run_all_three_modes_and_resource_guardrails(tmp_path):
     assert "auto-dropping concurrency" in dropped.stderr
     payload_dropped = json.loads(dropped.stdout)
     assert payload_dropped["round_task_concurrency"] == 1
+
+    for override in (["--max-disk-used-pct=0.01"], ["--max-disk-used-pct", "0.01"]):
+        blocked = subprocess.run(
+            [str(REPO_ROOT / "run_hl.sh"), "--dry-run", "--", *override],
+            capture_output=True, text=True, check=False,
+        )
+        assert blocked.returncode != 0
+        assert "0.01% maximum" in blocked.stderr
+
+    disabled = _run_hl_dry_run(
+        tmp_path, [], extra_env={"HL_MIN_FREE_DISK_GB": "0", "HL_MAX_DISK_USED_PCT": "0.01"}
+    )
+    assert disabled.returncode == 0, disabled.stderr
 
     # Disk preflight blocks launch when free disk < minimum threshold
     disk_blocked = _run_hl_dry_run(
@@ -1694,10 +1708,14 @@ def test_run_hl_sh_does_not_freeze_with_sigttin_in_pty(tmp_path):
                     chunks.append(chunk)
                 break
 
-        assert proc.poll() is not None, (
-            "run_hl.sh hung in controlling PTY (likely SIGTTIN freeze); "
-            f"output={b''.join(chunks).decode(errors='replace')!r}"
-        )
+        # PTY EOF can precede the child becoming waitable.
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                "run_hl.sh hung in controlling PTY (likely SIGTTIN freeze); "
+                f"output={b''.join(chunks).decode(errors='replace')!r}"
+            )
         assert proc.returncode == 0, b"".join(chunks).decode(errors="replace")
         log_file = fake_repo / "trials" / "background_logs" / "pty-sigttin-test.log"
         assert json.loads(log_file.read_text()) == {"stdin_eof": True, "stdin_len": 0}
@@ -1939,6 +1957,10 @@ def test_run_campaign_concurrent_j2_sigterm_terminates_harbor_trees_and_exits_14
             "2",
             "--campaign-id",
             "j2-sigterm-test",
+            "--docker-memory",
+            "512m",
+            "--docker-memory-swap",
+            "512m",
             "--models-config",
             str(models_path),
             "--env-file",
@@ -2066,6 +2088,10 @@ def test_regression_check_sigterm_terminates_harbor_child_process_groups(
         [
             sys.executable,
             "scripts/regression_check.py",
+            "--docker-memory",
+            "512m",
+            "--docker-memory-swap",
+            "512m",
             "--path",
             str(dataset_dir),
             "--memory-path",

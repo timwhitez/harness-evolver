@@ -2488,6 +2488,10 @@ codex_update:
     _write_task(dataset_path, "task-b", category="database", difficulty="easy")
     _write_task(dataset_path, "task-c", category="devops", difficulty="medium")
 
+    prior = tmp_path / "trials" / "runs" / "prior"
+    prior.mkdir(parents=True)
+    (prior / "result.json").write_text(json.dumps({"task_id": "task-b", "wall_time_seconds": 900}))
+
     completed = subprocess.run(
         [
             sys.executable,
@@ -2528,6 +2532,7 @@ codex_update:
     assert "--task-concurrency 2" in payload["regression"]["pre"]["command"]
     assert "--no-force-build" in payload["regression"]["pre"]["command"]
     assert payload["task_rotation"]["balance_by_duration"] is True
+    assert payload["pending_tasks"][0] == "task-b"
 
 
 def test_codex_update_interval_cooldown_and_pre_regression_are_audit_only():
