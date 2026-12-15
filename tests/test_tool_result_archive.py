@@ -560,7 +560,7 @@ def test_bootstrap_prompts_default_off_baseline_and_enabled_capture(
         payload = json.dumps({'requests': observed, 'trajectory': result.trajectory,
                               'tools': result.tool_calls}, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(payload.encode()).hexdigest()
-        assert digest == '647193a45622732bf81550c16637e9a6b6774e42f09285fbc79cfee9d3904a24', digest
+        assert digest == 'f9e0e039b60722f1603ad119fb42c57688c5f55a989d080f1efe6121cbf57168', digest
         assert not (tmp_path / 'tool-results').exists()
 
 

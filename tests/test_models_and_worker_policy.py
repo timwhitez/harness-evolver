@@ -528,6 +528,7 @@ def test_worker_injects_process_boundary_verification_guidance(monkeypatch):
     agent.run("finish task", {"task_id": "task-a"})
 
     task_message = observed_messages[0][1]["content"]
+    assert "hidden checks under /tests" in task_message
     assert "## Before Declaring Completion" in task_message
     assert "same observable process" in task_message
     assert "boundary the verifier will use" in task_message

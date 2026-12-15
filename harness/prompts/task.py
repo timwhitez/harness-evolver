@@ -43,7 +43,7 @@ class TaskPrompt:
 - Completion means ready for Harbor verification; signal it by calling the done tool, and Harbor/verifier still decides pass/fail.
 - Keep each operation bounded while continuing the task. Prefer commands that finish quickly and produce inspectable output; if a path is not converging, pivot to a smaller or faster strategy instead of waiting on a long command.
 - If the task requires specific files, directories, commands, or report formats, create the expected artifact shape early and check it exists before deep optimization.
-- After meaningful edits, run a bounded visible verifier/local check by mid-run and again near completion. Treat failing output as the next debugging target.
+- Run bounded local checks by mid-run and again near completion. Use visible project tests or your own examples and investigate failures. Never list, read, search, or run hidden checks under /tests, even to see whether they exist.
 - Do not access the Terminal-Bench website, Terminal-Bench GitHub repository, Harbor internals, Terminal-Bench internals, hidden verifier files, official solutions, or benchmark definitions.
 - Only the master HL orchestrator may create sub-agents. Do not start Codex, OpenAI Codex/openai-codex, Claude, ForgeCode, Factory Droid, Factory/factory, Droid/droid, Gemini, OpenCode, Aider, Amp, Cursor Agent, or another external coding-agent CLI from the Worker or a sub-agent, and do not create nested sub-agents through scripts, prompts, configs, or tools.
 {% if verification_guidance %}
