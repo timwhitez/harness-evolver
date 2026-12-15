@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from functools import lru_cache
 from hashlib import sha256
 from importlib import resources
 from importlib.resources.abc import Traversable
@@ -58,7 +57,6 @@ def _update_content_digest(
     digest.update(payload)
 
 
-@lru_cache(maxsize=1)
 def runtime_resource_digest() -> str:
     """Return a content address for the complete bundled runtime resource set."""
 

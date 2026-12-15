@@ -21,6 +21,23 @@ from bench.runtime_resources import (
 from harness_evolver.cli import _trial_argv_with_runtime_defaults
 
 
+def test_runtime_cache_tracks_worker_edits_in_same_process(tmp_path, monkeypatch):
+    import shutil
+    from bench import runtime_resources
+
+    bundle = tmp_path / "bundle"
+    shutil.copytree(runtime_resources._resource_root(), bundle)
+    monkeypatch.setattr(runtime_resources, "_resource_root", lambda: bundle)
+    cache = tmp_path / "cache"
+    before = materialize_runtime_resources(cache)
+    source = Path("hl-worker-core/src/main.rs")
+    (bundle / source).write_text("// updated worker\n")
+    after = materialize_runtime_resources(cache)
+    assert before != after
+    assert (after / source).read_bytes() == (bundle / source).read_bytes()
+    assert (before / source).read_bytes() != (after / source).read_bytes()
+
+
 def test_materializes_complete_resources_outside_repository(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
