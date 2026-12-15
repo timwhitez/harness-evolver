@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2193,6 +2193,13 @@ def _advance_task_rotation(
     campaign_state["updated_at"] = datetime.now().isoformat()
 
 
+def _primary_trial_entries(state: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Keep diagnostic reruns in memory without counting them toward progress or scores."""
+    for entry in state.get("completed") or []:
+        if isinstance(entry, dict) and not entry.get("diagnostic"):
+            yield entry
+
+
 def _resume_loop_iteration_index(campaign_state: dict[str, Any]) -> int:
     """Return the HLLoop iteration counter to use before the next resume run.
 
@@ -2204,9 +2211,7 @@ def _resume_loop_iteration_index(campaign_state: dict[str, Any]) -> int:
     """
 
     completed_iterations: list[int] = []
-    for entry in campaign_state.get("completed") or []:
-        if not isinstance(entry, dict) or entry.get("diagnostic"):
-            continue
+    for entry in _primary_trial_entries(campaign_state):
         try:
             iteration = int(entry.get("iteration") or 0)
         except (TypeError, ValueError):
@@ -2228,9 +2233,7 @@ def _resume_summary_ids_by_iteration(campaign_state: dict[str, Any]) -> dict[int
         if isinstance(entry, dict) and entry.get("summary_id")
     }
     resumed: dict[int, str] = {}
-    for entry in campaign_state.get("completed") or []:
-        if not isinstance(entry, dict) or entry.get("diagnostic"):
-            continue
+    for entry in _primary_trial_entries(campaign_state):
         summary_id = str(entry.get("summary_id") or "").strip()
         if not summary_id or summary_id in recorded_summary_ids:
             continue
@@ -2258,8 +2261,8 @@ def _resume_summary_trials(
     from hl.model_scope import model_scope_from_trial, model_scope_matches
 
     restored = []
-    for entry in state.get("completed") or []:
-        if entry.get("summary_id") != summary_id or entry.get("diagnostic"):
+    for entry in _primary_trial_entries(state):
+        if entry.get("summary_id") != summary_id:
             continue
         if entry["task_id"] in tasks:
             continue
@@ -2302,9 +2305,7 @@ def _current_rotation_completed_task_ids(campaign_state: dict[str, Any]) -> set[
         if str(trial_id)
     }
     active_completed: set[str] = set()
-    for entry in campaign_state.get("completed") or []:
-        if not isinstance(entry, dict) or entry.get("diagnostic"):
-            continue
+    for entry in _primary_trial_entries(campaign_state):
         summary_id = str(entry.get("summary_id") or "")
         task_id = str(entry.get("task_id") or "")
         trial_id = str(entry.get("trial_id") or "")
@@ -2477,7 +2478,7 @@ def _cap_pending_tasks(
 
 def _completed_campaign_task_ids(campaign_state: dict[str, Any]) -> list[str]:
     seen: dict[str, None] = {}
-    for entry in campaign_state.get("completed") or []:
+    for entry in _primary_trial_entries(campaign_state):
         task_id = str(entry.get("task_id") or "")
         if task_id:
             seen.setdefault(task_id, None)
@@ -12257,10 +12258,23 @@ def _build_campaign_report_from_state(
         {},
     )
     report["same_model_frontier"] = campaign_state.get("same_model_frontier", {})
-    if summaries:
-        report["iteration_summaries"] = [
-            summary.model_dump(mode="json") for summary in summaries
-        ]
+    rounds = [summary.model_dump(mode="json") for summary in summaries]
+    if len(state_summaries) > len(rounds):
+        # A resumed runner only has the current process's summaries in memory.
+        by_id = {row["summary_id"]: row for row in rounds}
+        rounds = []
+        for entry in state_summaries:
+            sid = entry["summary_id"]
+            row = by_id.get(sid)
+            if row is None and Path(sid).name == sid and hasattr(memory, "get_summary"):
+                try:
+                    row = memory.get_summary(sid).model_dump(mode="json")
+                except FileNotFoundError:
+                    pass
+            if row and row["trial_ids"] == entry.get("trial_ids"):
+                rounds.append(row)
+    if rounds:
+        report["iteration_summaries"] = rounds
     return report
 
 
@@ -12791,7 +12805,7 @@ def _patch_lineage_from_state_summaries(
 
 def _load_campaign_state_trials(memory: Any, campaign_state: dict[str, Any]) -> list[Any]:
     trials = []
-    for entry in campaign_state.get("completed") or []:
+    for entry in _primary_trial_entries(campaign_state):
         trial_id = str(entry.get("trial_id") or "")
         if not trial_id:
             continue
@@ -12806,9 +12820,7 @@ def _campaign_state_checkpoint_task_results(
     campaign_state: dict[str, Any],
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    for entry in campaign_state.get("completed") or []:
-        if not isinstance(entry, dict):
-            continue
+    for entry in _primary_trial_entries(campaign_state):
         trial_id = str(entry.get("trial_id") or "")
         task_id = str(entry.get("task_id") or "")
         if not trial_id or not task_id:

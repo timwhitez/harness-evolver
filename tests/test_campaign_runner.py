@@ -11229,6 +11229,13 @@ def test_campaign_checkpoint_report_uses_lightweight_task_results(tmp_path, monk
     memory.record_trial(trial)
     _record_campaign_trial(state, trial, iteration=3, summary_id="summary_003")
 
+    diagnostic = trial.model_copy(update={
+        "trial_id": "task-a__diagnostic", "status": TrialStatus.PASSED, "score": 1.0,
+        "metadata": {"diagnostic": True},
+    })
+    memory.record_trial(diagnostic)
+    _record_campaign_trial(state, diagnostic, iteration=3, summary_id="summary_003")
+
     report = _build_campaign_report_from_state(
         campaign_id="camp",
         tasks=["task-a"],
@@ -11244,6 +11251,9 @@ def test_campaign_checkpoint_report_uses_lightweight_task_results(tmp_path, monk
         checkpoint=True,
     )
 
+    assert report["best"]["score"] == 0.0
+    assert report["efficiency_metrics"]["tasks"] == 1
+    assert len(report["campaign_state"]["completed"]) == 2
     assert report["task_results_deep_analysis_skipped"] is True
     assert report["task_results"] == [
         {
@@ -11291,6 +11301,9 @@ def test_campaign_report_preserves_last_accepted_codex_update_from_state(tmp_pat
     )
     memory.record_trial(trial)
     _record_campaign_trial(state, trial, iteration=1, summary_id=summary.summary_id)
+    previous = TrialSummary(summary_id="prior", trial_ids=["task-a__old"], total_tasks=1)
+    memory.record_summary(previous)
+    _record_campaign_summary(state, previous)
     _record_campaign_summary(state, summary)
     accepted_update = {
         "packet_id": "codex_packet_20260710_185513_revalidated",
@@ -11325,6 +11338,7 @@ def test_campaign_report_preserves_last_accepted_codex_update_from_state(tmp_pat
         checkpoint=False,
     )
 
+    assert [row["summary_id"] for row in report["iteration_summaries"]] == ["prior", "summary_001"]
     assert report["summaries"][0]["summary_id"] == "camp_aggregate"
     assert report["last_accepted_codex_update"] == accepted_update
     assert report["campaign_state"]["last_accepted_codex_update"] == accepted_update
