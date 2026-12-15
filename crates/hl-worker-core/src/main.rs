@@ -348,6 +348,8 @@ struct WorkerState {
     single_file_deliverable_hygiene_checkpoint_injected: bool,
     single_file_deliverable_contract_observed_turn: usize,
     last_single_file_deliverable_preflight_turn: usize,
+    single_file_preflight_history_len: usize,
+    verified_single_file_spec: SingleFileDeliverablePreflightSpec,
     last_single_file_deliverable_preflight_checkpoint_turn: usize,
     last_single_file_deliverable_finalization_checkpoint_turn: usize,
     deliverable_size_cap_checkpoint_injected: bool,
@@ -761,6 +763,8 @@ impl WorkerState {
             single_file_deliverable_hygiene_checkpoint_injected: false,
             single_file_deliverable_contract_observed_turn,
             last_single_file_deliverable_preflight_turn: 0,
+            single_file_preflight_history_len: 0,
+            verified_single_file_spec: SingleFileDeliverablePreflightSpec::default(),
             last_single_file_deliverable_preflight_checkpoint_turn: 0,
             last_single_file_deliverable_finalization_checkpoint_turn: 0,
             deliverable_size_cap_checkpoint_injected: false,
@@ -18314,17 +18318,17 @@ fn looks_like_local_exception(text: &str) -> bool {
 }
 
 fn line_reports_exception_marker(line: &str, needle: &str) -> bool {
-    let Some(index) = line.find(needle) else {
-        return false;
-    };
-    // Source listings, comments, and echoed code can contain the same tokens
-    // without any exception having been raised; only a marker that is not
-    // introduced by an `except`/`raise` clause or a comment counts.
-    let prefix = line[..index].trim();
-    !(prefix.contains("except")
-        || prefix.contains("raise")
-        || prefix.ends_with('#')
-        || prefix.ends_with("//"))
+    line.match_indices(needle).any(|(index, _)| {
+        let prefix = line[..index].trim_end();
+        // A line number or a completed handler can precede the current clause.
+        let clause = prefix.rsplit(':').next().unwrap_or("").trim_start();
+        let clause = clause.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
+        !matches!(clause, "raise" | "except")
+            && !clause.starts_with("except (")
+            && !clause.starts_with("except(")
+            && !prefix.ends_with('#')
+            && !prefix.ends_with("//")
+    })
 }
 
 fn exception_observation(text: &str) -> String {
@@ -21314,10 +21318,7 @@ fn single_file_expected_files_from_text(text: &str) -> Vec<String> {
         }
     }
     for marker in ["Expected only ", "only ", "Verify that only "] {
-        let mut search = 0usize;
-        while let Some(offset) = text[search..].find(marker) {
-            let start = search + offset + marker.len();
-            let tail = &text[start..];
+        for tail in text.split(marker).skip(1) {
             let token = tail
                 .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ':' | ')' | ']' | '}'))
                 .next()
@@ -21328,7 +21329,6 @@ fn single_file_expected_files_from_text(text: &str) -> Vec<String> {
                     files.push(file);
                 }
             }
-            search = start + token.len().max(1);
         }
     }
     files
@@ -21621,6 +21621,8 @@ fn record_successful_single_file_deliverable_preflight(
     let command = args.get("command").and_then(Value::as_str).unwrap_or("");
     let spec = single_file_deliverable_preflight_spec(state);
     state.last_single_file_deliverable_preflight_turn = state.turn_count;
+    state.single_file_preflight_history_len = state.tool_call_history.len();
+    state.verified_single_file_spec = spec.clone();
     for file in &spec.expected_files {
         if !spec.final_dir.trim().is_empty() {
             state.confirmed_deliverables.insert(format!(
@@ -21817,13 +21819,6 @@ fn maybe_inject_single_file_deliverable_preflight_checkpoint(state: &mut WorkerS
 // scheduling constant: it never stops the loop.
 const SINGLE_FILE_DELIVERABLE_FINALIZATION_WINDOW_TURNS: usize = 4;
 
-fn single_file_failed_tool_call_after_turn(state: &WorkerState, turn: usize) -> bool {
-    state.tool_call_history.iter().any(|event| {
-        event.get("turn").and_then(Value::as_u64).unwrap_or(0) as usize > turn
-            && event.get("success").and_then(Value::as_bool) == Some(false)
-    })
-}
-
 fn maybe_inject_single_file_deliverable_finalization_checkpoint(state: &mut WorkerState) -> bool {
     let preflight_turn = state.last_single_file_deliverable_preflight_turn;
     if preflight_turn == 0 {
@@ -21847,10 +21842,21 @@ fn maybe_inject_single_file_deliverable_finalization_checkpoint(state: &mut Work
     {
         return false;
     }
-    if single_file_failed_tool_call_after_turn(state, preflight_turn) {
+    if state
+        .tool_call_history
+        .iter()
+        .skip(state.single_file_preflight_history_len)
+        .any(|event| event.get("success").and_then(Value::as_bool) == Some(false))
+    {
         return false;
     }
     let spec = single_file_deliverable_preflight_spec(state);
+    // Incidental paths in tool output can invalidate a reminder without changing the task.
+    if spec.final_dir != state.verified_single_file_spec.final_dir
+        || spec.expected_files != state.verified_single_file_spec.expected_files
+    {
+        return false;
+    }
     if spec.final_dir.trim().is_empty() || spec.expected_files.is_empty() {
         return false;
     }
@@ -43289,6 +43295,12 @@ PY";
     }
 
     #[test]
+    fn single_file_markers_at_end_and_around_unicode_are_safe() {
+        assert!(single_file_expected_files_from_text("only ").is_empty());
+        assert!(single_file_expected_files_from_text("only '测'").is_empty());
+    }
+
+    #[test]
     fn single_file_finalization_checkpoint_fires_after_quiet_window() {
         let mut state = polyglot_worker_state("single-file-polyglot", "main.py.c");
         state.turn_count = 5;
@@ -43323,6 +43335,12 @@ PY";
         ));
 
         state.turn_count = 9;
+        state.tool_call_history.last_mut().unwrap()["output"] = json!("Expected only main.rs");
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(&mut state));
+        state.tool_call_history.last_mut().unwrap()["output"] = json!("/app/scratch/main.rs");
+        assert!(!single_file_deliverable_preflight_pending(&state));
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(&mut state));
+        state.tool_call_history.last_mut().unwrap()["output"] = json!("610");
         assert!(maybe_inject_single_file_deliverable_finalization_checkpoint(
             &mut state
         ));
@@ -43400,9 +43418,11 @@ PY";
             "output": "",
             "error": "exit code: 1",
         }));
-        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(
-            &mut state
-        ));
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(&mut state));
+
+        // A later tool can fail in the same model turn as the passing preflight.
+        state.tool_call_history.last_mut().unwrap()["turn"] = json!(5);
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(&mut state));
 
         state.tool_call_history.clear();
         state.todo_items = vec![TodoItem {
@@ -43410,25 +43430,37 @@ PY";
             content: "finish the deliverable".to_string(),
             status: "in_progress".to_string(),
         }];
-        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(
-            &mut state
-        ));
+        assert!(!maybe_inject_single_file_deliverable_finalization_checkpoint(&mut state));
 
         state.todo_items.clear();
-        assert!(maybe_inject_single_file_deliverable_finalization_checkpoint(
-            &mut state
-        ));
+        assert!(maybe_inject_single_file_deliverable_finalization_checkpoint(&mut state));
     }
 
     #[test]
     fn source_listing_exception_tokens_are_not_local_exceptions() {
+        assert!(!looks_like_local_exception("1\texcept ValueError:"));
+        assert!(!looks_like_local_exception("except (AssertionError, ValueError):"));
+        assert!(!looks_like_local_exception("42: except (ValueError, AssertionError):"));
+        assert!(looks_like_local_exception(
+            "Unhandled exception: ValueError: bad"
+        ));
+        assert!(looks_like_local_exception(
+            "Exception in thread 'main' panicked"
+        ));
+        assert!(looks_like_local_exception(
+            "except ValueError: actual ValueError: bad"
+        ));
         let printed_source = "python lines from index 1:\n  19:             n = int(sys.argv[1])\n  20:         except ValueError:\n  21:             n = 0\n";
         assert!(!looks_like_local_exception(printed_source));
         assert!(!looks_like_local_exception(
             "  4:     raise AssertionError(\"unexpected\")\n"
         ));
-        assert!(!looks_like_local_exception("# ValueError: handled upstream\n"));
-        assert!(!looks_like_local_exception("// TypeError: documented case\n"));
+        assert!(!looks_like_local_exception(
+            "# ValueError: handled upstream\n"
+        ));
+        assert!(!looks_like_local_exception(
+            "// TypeError: documented case\n"
+        ));
 
         assert!(looks_like_local_exception(
             "Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\nValueError: bad\n"
