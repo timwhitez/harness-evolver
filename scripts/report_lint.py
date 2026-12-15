@@ -42,6 +42,18 @@ def _changed_files_from_diff(diff_text: str) -> list[str]:
         path = after if after != "/dev/null" else before
         if path and path not in paths:
             paths.append(path)
+    if paths:
+        return paths
+
+    # CodexUpdateEngine writes difflib headers without a "diff --git" preamble.
+    for match in re.finditer(
+        r"^--- (?:a/([^\n]+)|/dev/null)\n\+\+\+ (?:b/([^\n]+)|/dev/null)\n@@ ",
+        diff_text, re.M,
+    ):
+        before, after = match.groups()
+        path = after or before
+        if path and path not in paths:
+            paths.append(path)
     return paths
 
 
@@ -99,6 +111,10 @@ def load_packet_lint_context(
         diff_text = diff_path.read_text()
         changed_files = _changed_files_from_diff(diff_text)
         changed_files_source = "git.diff"
+    elif review_path.is_file():
+        host_review = _load_json(review_path)
+        changed_files = [str(path) for path in host_review.get("changed_files") or []]
+        changed_files_source = "review.json.changed_files"
     elif review_context_path.is_file():
         review_context = _load_json(review_context_path)
         changed_files, ignore_files = _current_isolated_delta(
@@ -106,10 +122,6 @@ def load_packet_lint_context(
             review_context=review_context,
         )
         changed_files_source = "current_worktree_minus_baseline_hashes"
-    elif review_path.is_file():
-        host_review = _load_json(review_path)
-        changed_files = [str(path) for path in host_review.get("changed_files") or []]
-        changed_files_source = "review.json.changed_files"
     else:
         raise ValueError(
             "packet dir has no git.diff, review_context.json, or review.json actual-delta source"

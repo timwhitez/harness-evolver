@@ -149,6 +149,33 @@ def _write_packet_dir(tmp_path, *, changed_path: str = "bench/agent.py"):
     return packet_dir, packet
 
 
+def test_replay_reads_engine_unified_diff_and_archived_noop(tmp_path):
+    directory, _ = _write_packet_dir(tmp_path)
+    (directory / "git.diff").write_text(
+        "diff --git a/path with spaces.txt b/path with spaces.txt\n"
+        "--- /dev/null\n+++ b/path with spaces.txt\t\n@@ -0,0 +1 @@\n+added\n"
+    )
+    assert load_packet_lint_context(directory, repo_root=tmp_path)["changed_files"] == [
+        "path with spaces.txt"
+    ]
+    engine = CodexUpdateEngine(repo_root=tmp_path)
+    diff = "".join(engine._file_delta_diff(path, before, after)[0] for path, before, after in [
+        ("bench/edit.py", b"old", b"new"),
+        ("tests/add.py", None, b"new"),
+        ("tests/remove.py", b"old", None),
+    ])
+    (directory / "git.diff").write_text(diff)
+    context = load_packet_lint_context(directory, repo_root=tmp_path)
+    assert context["changed_files"] == ["bench/edit.py", "tests/add.py", "tests/remove.py"]
+
+    (directory / "git.diff").write_text("")
+    (directory / "review_context.json").write_text("{}")
+    (directory / "review.json").write_text('{"changed_files": []}')
+    context = load_packet_lint_context(directory, repo_root=tmp_path)
+    assert context["changed_files"] == []
+    assert context["changed_files_source"] == "review.json.changed_files"
+
+
 def _host_review(report, packet_context, packet, tmp_path):
     changed_files = packet_context["changed_files"]
     base = PatchReviewer(
