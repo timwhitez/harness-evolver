@@ -111,6 +111,7 @@ class HLLoop:
     campaign_id: str = ""
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     resumed_summary_ids: dict[int, str] = field(default_factory=dict)
+    resumed_trials: list[TrialResult] = field(default_factory=list, repr=False)
     _owned_summary_ids: set[str] = field(default_factory=set, repr=False)
 
     def __post_init__(self):
@@ -267,6 +268,15 @@ class HLLoop:
             stop_after_trial=stop_after_trial,
         )
         task_run_wall_time_seconds = max(0.0, time.monotonic() - task_run_started)
+
+        # Checkpointed trials already have artifacts and must participate in the same summary.
+        if self.resumed_trials:
+            results = self.resumed_trials + results
+            self.system.trial_count += len(self.resumed_trials)
+            for trial in self.resumed_trials:
+                if trial.status == TrialStatus.PASSED and trial.verified:
+                    self.system.record_solved(trial.task_id)
+            self.resumed_trials = []
 
         # ── 2. Collect Feedback ──
         feedback_signals: list[FeedbackSignal] = []

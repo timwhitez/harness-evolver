@@ -11348,6 +11348,7 @@ def test_resume_current_rotation_uses_only_active_summary_progress():
     state["completed"] = [
         {"task_id": "task-a", "trial_id": "task-a__old", "summary_id": "summary_001"},
         {"task_id": "task-b", "trial_id": "task-b__old", "summary_id": "summary_001"},
+        {"task_id": "task-b", "trial_id": "task-b__diag", "summary_id": "summary_001", "diagnostic": True},
         {"task_id": "task-a", "trial_id": "task-a__new", "summary_id": "summary_002"},
     ]
 

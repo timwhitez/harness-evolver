@@ -163,6 +163,55 @@ def test_issue_191_campaign_scoped_summaries_and_resume_reuse(tmp_path):
     assert memory.get_latest_summary().summary_id == "camp-a__summary_002"
 
 
+def test_issue_191_partial_round_restores_prior_receipt_once(tmp_path):
+    memory = FileSystemMemory(base_path=str(tmp_path / "trials"))
+    cfg = {"provider": "openai", "model": "gpt-5.4"}
+    prior = _make_trial("alpha", status=TrialStatus.TIMEOUT, score=0, model_config=cfg)
+    memory.record_trial(prior)
+    sid = "camp__summary_005"
+    state = {"completed": [
+        {"task_id": "alpha", "trial_id": prior.trial_id, "summary_id": sid},
+        {"summary_id": sid, "diagnostic": True},
+        {"summary_id": "other", "trial_id": "unrelated"},
+    ]}
+    with pytest.raises(ValueError, match="model mismatch"):
+        run_campaign._resume_summary_trials(state, memory, sid, ["beta"], "model=other")
+    loop = HLLoop(memory=memory, goal_store=GoalStore(tmp_path / "goal.json"), campaign_id="camp")
+    loop.iteration = 4
+    loop.resumed_summary_ids = {5: sid}
+    loop.resumed_trials = run_campaign._resume_summary_trials(
+        state, memory, sid, ["beta"], model_scope_from_config(cfg)
+    )
+    runner = _SingleTaskRunner(_make_trial("beta", model_config=cfg))
+    summary = loop.run_iteration(["beta"], {}, {}, runner)
+    assert len(runner.contexts) == 1
+    assert summary.trial_ids == [prior.trial_id, "beta__001"]
+    assert summary.overall_score == 0.5
+    assert not loop.resumed_trials
+
+
+def test_issue_191_resume_after_last_trial_does_not_consume_next_rotation(tmp_path):
+    memory = FileSystemMemory(base_path=str(tmp_path / "trials"))
+    cfg = {"provider": "openai", "model": "gpt-5.4"}
+    sid = "camp__summary_001"
+    state = run_campaign._new_campaign_state("camp", ["a", "b", "c"])
+    state["task_rotation"] = {"current": ["a", "b"], "next_cursor": 2, "cursor": 0}
+    for task in ["a", "b"]:
+        trial = _make_trial(task, model_config=cfg)
+        memory.record_trial(trial)
+        run_campaign._record_campaign_trial(state, trial, iteration=1, summary_id=sid)
+        pending = run_campaign._unfinished_rotation_batch(state, {"enabled": True})
+        assert pending == (["b"] if task == "a" else [])
+    loop = HLLoop(memory=memory, goal_store=GoalStore(tmp_path / "goal.json"), campaign_id="camp")
+    loop.resumed_summary_ids = {1: sid}
+    loop.resumed_trials = run_campaign._resume_summary_trials(
+        state, memory, sid, pending, model_scope_from_config(cfg)
+    )
+    summary = loop.run_iteration(pending, {}, {}, None)
+    assert summary.trial_ids == ["a__001", "b__001"]
+    assert state["task_rotation"]["cursor"] == 0
+
+
 def test_issue_191_get_latest_summary_uses_timestamp_not_lexicographical_filename(tmp_path):
     memory = FileSystemMemory(base_path=str(tmp_path / "trials"))
     memory.record_summary(

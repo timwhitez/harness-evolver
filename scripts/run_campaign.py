@@ -729,7 +729,9 @@ def main() -> int:
     )
     _ensure_task_rotation_state(campaign_state, campaign_tasks, task_rotation)
     all_pending_tasks = _pending_campaign_tasks(campaign_tasks, campaign_state)
-    tasks = _iteration_tasks(
+    # Do not advance the cursor when the last trial landed before its summary.
+    resume_batch = _unfinished_rotation_batch(campaign_state, task_rotation) if args.resume else None
+    tasks = resume_batch if resume_batch is not None else _iteration_tasks(
         campaign_tasks=campaign_tasks,
         fixed_tasks=_cap_pending_tasks(
             _fixed_iteration_task_slice(campaign_tasks, all_pending_tasks),
@@ -856,7 +858,7 @@ def main() -> int:
 
     _ensure_goal_from_config(goal_store, trials_config, args, parser)
 
-    if not tasks:
+    if not tasks and resume_batch is None:
         parser.error(
             "campaign task selection produced no runnable tasks; choose at least "
             "one task or enable task rotation. An exhausted prior task slice is "
@@ -878,6 +880,11 @@ def main() -> int:
     if args.resume:
         loop.iteration = _resume_loop_iteration_index(campaign_state)
         loop.resumed_summary_ids = _resume_summary_ids_by_iteration(campaign_state)
+        active_summary = loop.resumed_summary_ids.get(loop.iteration + 1)
+        if active_summary:
+            loop.resumed_trials = _resume_summary_trials(
+                campaign_state, memory, active_summary, tasks, agent_model_scope
+            )
 
     if not args.skip_network_preflight:
         preflight_result = _run_network_preflight(args, blocking=False)
@@ -1051,7 +1058,7 @@ def main() -> int:
                 break
 
             all_pending_tasks = _pending_campaign_tasks(campaign_tasks, campaign_state)
-            tasks = _iteration_tasks(
+            tasks = resume_batch if resume_batch is not None else _iteration_tasks(
                 campaign_tasks=campaign_tasks,
                 fixed_tasks=_cap_pending_tasks(
                     _fixed_iteration_task_slice(campaign_tasks, all_pending_tasks),
@@ -1062,7 +1069,8 @@ def main() -> int:
                 rotation_plan=task_rotation,
                 parser=parser,
             )
-            if not tasks:
+            resume_batch = None
+            if not tasks and not getattr(loop, "resumed_trials", None):
                 _record_task_epoch_rollover_event(
                     campaign_state,
                     iteration=loop.iteration + 1,
@@ -2197,7 +2205,7 @@ def _resume_loop_iteration_index(campaign_state: dict[str, Any]) -> int:
 
     completed_iterations: list[int] = []
     for entry in campaign_state.get("completed") or []:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("diagnostic"):
             continue
         try:
             iteration = int(entry.get("iteration") or 0)
@@ -2221,7 +2229,7 @@ def _resume_summary_ids_by_iteration(campaign_state: dict[str, Any]) -> dict[int
     }
     resumed: dict[int, str] = {}
     for entry in campaign_state.get("completed") or []:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("diagnostic"):
             continue
         summary_id = str(entry.get("summary_id") or "").strip()
         if not summary_id or summary_id in recorded_summary_ids:
@@ -2233,6 +2241,35 @@ def _resume_summary_ids_by_iteration(campaign_state: dict[str, Any]) -> dict[int
         if iteration > 0:
             resumed[iteration] = summary_id
     return resumed
+
+
+def _unfinished_rotation_batch(state: dict[str, Any], plan: dict[str, Any]) -> list[str] | None:
+    rotation = state.get("task_rotation") or {}
+    if not plan.get("enabled") or "next_cursor" not in rotation or not rotation.get("current"):
+        return None
+    if not _resume_summary_ids_by_iteration(state).get(_resume_loop_iteration_index(state) + 1):
+        return None
+    return _pending_current_rotation_tasks(state, plan)
+
+
+def _resume_summary_trials(
+    state: dict[str, Any], memory: Any, summary_id: str, tasks: list[str], model_scope: str
+) -> list[Any]:
+    from hl.model_scope import model_scope_from_trial, model_scope_matches
+
+    restored = []
+    for entry in state.get("completed") or []:
+        if entry.get("summary_id") != summary_id or entry.get("diagnostic"):
+            continue
+        if entry["task_id"] in tasks:
+            continue
+        trial = memory.get_trial(entry["trial_id"])
+        if trial.task_id != entry["task_id"] or not model_scope_matches(
+            model_scope_from_trial(trial), model_scope
+        ):
+            raise ValueError(f"Cannot resume {summary_id}: task or model mismatch for {trial.trial_id}")
+        restored.append(trial)
+    return restored
 
 
 def _pending_current_rotation_tasks(
@@ -2266,7 +2303,7 @@ def _current_rotation_completed_task_ids(campaign_state: dict[str, Any]) -> set[
     }
     active_completed: set[str] = set()
     for entry in campaign_state.get("completed") or []:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("diagnostic"):
             continue
         summary_id = str(entry.get("summary_id") or "")
         task_id = str(entry.get("task_id") or "")
