@@ -161,6 +161,8 @@ struct LlmToolCall {
 struct LlmResponse {
     message: LlmMessage,
     #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(default)]
     usage: Value,
     #[serde(default)]
     usage_observation: Value,
@@ -369,6 +371,10 @@ struct WorkerState {
     generated_solver_guard_reason: String,
     generated_solver_guard_command: String,
     consecutive_empty_response_turns: usize,
+    consecutive_output_cap_truncated_turns: usize,
+    output_cap_escalation_pending: bool,
+    output_cap_escalation_used: bool,
+    output_cap_escalation_disabled: bool,
     pending_prose_completion_without_done_turn: usize,
     pending_completion_gate_repair_turn: usize,
     pending_post_verification_todo_finalization_turn: usize,
@@ -784,6 +790,10 @@ impl WorkerState {
             generated_solver_guard_reason: String::new(),
             generated_solver_guard_command: String::new(),
             consecutive_empty_response_turns: 0,
+            consecutive_output_cap_truncated_turns: 0,
+            output_cap_escalation_pending: false,
+            output_cap_escalation_used: false,
+            output_cap_escalation_disabled: false,
             pending_prose_completion_without_done_turn: 0,
             pending_completion_gate_repair_turn: 0,
             pending_post_verification_todo_finalization_turn: 0,
@@ -1588,11 +1598,28 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
         state.compact_if_needed();
         let request_bytes = request_size_bytes(&state.messages, &state.tool_schemas);
         state.turn_count += 1;
-        send_event(&json!({
+        let mut llm_request = json!({
             "type": "llm_request",
             "messages": public_worker_messages(&state.messages),
             "tool_schemas": state.tool_schemas,
-        }));
+        });
+        let escalated_request = state.output_cap_escalation_pending;
+        if escalated_request {
+            state.output_cap_escalation_pending = false;
+            llm_request["request_hints"] = json!({
+                "reasoning_effort_step_down": true,
+                "disable_retries": true,
+            });
+            state.append_trajectory(json!({
+                "type": "output_cap_escalation_request",
+                "turn": state.turn_count,
+                "consecutive_output_cap_truncated_turns": state.consecutive_output_cap_truncated_turns,
+                "escalation": "one_shot_reasoning_effort_step_down",
+                "loop_stop_condition": false,
+                "time_round_token_limit_driven": false,
+            }));
+        }
+        send_event(&llm_request);
         let response = match read_typed_response::<LlmResponse>(stdin, "llm_response") {
             Ok(value) => value,
             Err(error) => {
@@ -1601,7 +1628,38 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
                 )
             }
         };
+        let content = response.message.content.clone();
+        let output_cap_truncation =
+            if response.message.tool_calls.is_empty() && content.trim().is_empty() {
+                output_cap_truncated_empty_response(
+                    response.finish_reason.as_deref(),
+                    &response.usage_details,
+                )
+            } else {
+                None
+            };
+        if escalated_request {
+            let outcome = if response.error.is_some() {
+                "provider_error"
+            } else if output_cap_truncation.is_some() {
+                "still_truncated"
+            } else {
+                "recovered"
+            };
+            if outcome != "recovered" {
+                state.output_cap_escalation_disabled = true;
+            }
+            state.append_trajectory(json!({
+                "type": "output_cap_escalation_outcome",
+                "turn": state.turn_count,
+                "outcome": outcome,
+                "escalation_disabled": state.output_cap_escalation_disabled,
+                "loop_stop_condition": false,
+                "time_round_token_limit_driven": false,
+            }));
+        }
         if let Some(error) = response.error.as_ref() {
+            state.consecutive_output_cap_truncated_turns = 0;
             if context_overflow_error(error) {
                 state.prune_ephemeral_tool_outputs();
                 let reduced = state.compact_context(Some(request_bytes));
@@ -1643,7 +1701,6 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
             &response.usage_observation,
             &response.usage_details,
         );
-        let content = response.message.content.clone();
         if !response.message.tool_calls.is_empty() {
             state.pending_prose_completion_without_done_turn = 0;
             state.pending_completion_gate_repair_turn = 0;
@@ -1715,6 +1772,7 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
                 normalize_local_verification_exception_result(&call.name, &args, &mut tool_result);
 
                 state.consecutive_empty_response_turns = 0;
+                state.consecutive_output_cap_truncated_turns = 0;
                 let tool_event = json!({
                     "turn": state.turn_count,
                     "tool": call.name,
@@ -2350,6 +2408,7 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
                 state,
                 &content,
                 protocol_recovery_checkpointed || completion_gate_recovery_checkpointed,
+                output_cap_truncation.as_ref(),
             );
         }
         state.prune_ephemeral_tool_outputs();
@@ -22418,27 +22477,137 @@ fn verification_checkpoint_message(state: &WorkerState) -> Option<String> {
     Some("Progress checkpoint: you have made or attempted solution changes since the last local verification. Before another long implementation, build, or install step, run a bounded visible check with verify or bash. Use a task-provided test, visible /tests/test.sh, or a small representative command when available; do not inspect hidden verifier files, official solutions, or benchmark definitions. Also check that any required output files or directories already exist in the expected location. If the check fails, make the smallest targeted fix from that failure output before continuing.".to_string())
 }
 
+/// Consecutive cap-truncated empty turns required before the one-shot
+/// request-shape escalation is armed. One cause-specific recovery prompt is
+/// always cheaper than a request-shape change, so the escalation only fires
+/// after that prompt layer has already failed once.
+const OUTPUT_CAP_ESCALATION_STREAK: usize = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutputCapTruncation {
+    finish_reason: String,
+    completion_tokens: i64,
+    reasoning_tokens: i64,
+    detected_by: Vec<String>,
+}
+
+fn usage_detail_i64(details: &Value, key: &str) -> i64 {
+    details.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// Detect an assistant turn that was cut off at the per-turn output limit
+/// before it emitted visible content or a tool call.
+///
+/// The provider `finish_reason` is authoritative when the bridge reports it:
+/// an explicit non-length reason rules the mechanism out. When the bridge does
+/// not report one (older bridge, provider omission), the usage signature
+/// fills in: every output token was hidden reasoning and nothing was emitted.
+fn output_cap_truncated_empty_response(
+    finish_reason: Option<&str>,
+    usage_details: &Value,
+) -> Option<OutputCapTruncation> {
+    let normalized_finish_reason = finish_reason
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let completion_tokens = usage_detail_i64(usage_details, "completion_tokens");
+    let reasoning_tokens = usage_detail_i64(usage_details, "reasoning_tokens");
+    let usage_signature = reasoning_tokens > 0 && reasoning_tokens >= completion_tokens;
+    let length_finish_reason = matches!(
+        normalized_finish_reason.as_str(),
+        "length" | "max_tokens" | "max_output_tokens"
+    );
+    if !normalized_finish_reason.is_empty() && !length_finish_reason {
+        return None;
+    }
+    if !length_finish_reason && !usage_signature {
+        return None;
+    }
+    let mut detected_by = Vec::new();
+    if length_finish_reason {
+        detected_by.push("finish_reason".to_string());
+    }
+    if usage_signature {
+        detected_by.push("usage_signature".to_string());
+    }
+    Some(OutputCapTruncation {
+        finish_reason: normalized_finish_reason,
+        completion_tokens,
+        reasoning_tokens,
+        detected_by,
+    })
+}
+
+fn output_cap_truncation_recovery_message(
+    state: &WorkerState,
+    truncation: &OutputCapTruncation,
+    repeated: bool,
+) -> String {
+    let evidence = format!(
+        "finish_reason={}, {} of {} output tokens were hidden reasoning",
+        first_non_empty(&[truncation.finish_reason.clone(), "unreported".to_string()]),
+        truncation.reasoning_tokens,
+        truncation.completion_tokens
+    );
+    if repeated {
+        format!(
+            "Repeated output-limit truncation recovery: {} consecutive assistant turns were cut off at the per-turn output limit before emitting any visible content or tool call ({}). Nothing from those turns ran. This is not a Worker stop condition. Keep hidden reasoning to a few sentences and emit exactly one small bounded tool call now; split any large edit, long file, or long command into several smaller tool calls. Do not send another turn that only reasons.",
+            state.consecutive_output_cap_truncated_turns, evidence
+        )
+    } else {
+        format!(
+            "Output-limit truncation recovery: the previous assistant turn was cut off at the per-turn output limit before it emitted any visible content or tool call ({}). Nothing from that turn ran, and its truncated reasoning is not part of this conversation. Do not restart the plan or re-derive the solution from scratch. Keep hidden reasoning to a few sentences, then emit exactly one small bounded tool call now (read, search, bash, edit, write, todo_write, or verify) that advances the current step. If the next step needs a large file or a long command, split it into several smaller tool calls instead of one oversized turn.",
+            evidence
+        )
+    }
+}
+
 fn recover_no_tool_assistant_response(
     state: &mut WorkerState,
     content: &str,
     already_checkpointed_protocol_recovery: bool,
+    truncation: Option<&OutputCapTruncation>,
 ) {
     if !content.trim().is_empty() {
         state.consecutive_empty_response_turns = 0;
+        state.consecutive_output_cap_truncated_turns = 0;
         if !already_checkpointed_protocol_recovery {
             maybe_recover_prose_completion_without_done(state, content);
         }
         return;
     }
     state.consecutive_empty_response_turns += 1;
+    if truncation.is_some() {
+        state.consecutive_output_cap_truncated_turns += 1;
+    } else {
+        state.consecutive_output_cap_truncated_turns = 0;
+    }
     state.append_trajectory(json!({
         "type": "empty_assistant_response",
         "turn": state.turn_count,
         "consecutive_empty_response_turns": state.consecutive_empty_response_turns,
     }));
+    if let Some(evidence) = truncation {
+        state.append_trajectory(json!({
+            "type": "output_cap_truncated_empty_response",
+            "turn": state.turn_count,
+            "finish_reason": first_non_empty(&[
+                evidence.finish_reason.clone(),
+                "unreported".to_string()
+            ]),
+            "completion_tokens": evidence.completion_tokens,
+            "reasoning_tokens": evidence.reasoning_tokens,
+            "detected_by": evidence.detected_by,
+            "consecutive_output_cap_truncated_turns": state.consecutive_output_cap_truncated_turns,
+            "loop_stop_condition": false,
+            "time_round_token_limit_driven": false,
+        }));
+    }
     let repeated = state.consecutive_empty_response_turns
         >= state.thresholds.empty_response_recovery_limit.max(1);
-    let recovery = if repeated {
+    let recovery = if let Some(evidence) = truncation {
+        output_cap_truncation_recovery_message(state, evidence, repeated)
+    } else if repeated {
         format!(
             "Repeated empty-response recovery checkpoint: the model has produced {} consecutive assistant turns with no visible content and no tool calls. This is not a Worker stop condition. Continue with a concrete visible next step now: call a tool to read, write, edit, search, update todos, verify, or call done only if the task is actually ready and backed by local evidence. Do not send another blank turn.",
             state.consecutive_empty_response_turns
@@ -22446,11 +22615,29 @@ fn recover_no_tool_assistant_response(
     } else {
         "The previous assistant turn had no visible content and no tool calls. Continue with a concrete visible next step now: call a tool to read, write, edit, search, update todos, or verify the current workspace. If the task is already complete, respond with a non-empty completion statement backed by local evidence. Do not send another blank turn.".to_string()
     };
+    if truncation.is_some()
+        && !state.output_cap_escalation_used
+        && !state.output_cap_escalation_disabled
+        && state.consecutive_output_cap_truncated_turns >= OUTPUT_CAP_ESCALATION_STREAK
+    {
+        state.output_cap_escalation_used = true;
+        state.output_cap_escalation_pending = true;
+        state.append_trajectory(json!({
+            "type": "output_cap_escalation_armed",
+            "turn": state.turn_count,
+            "consecutive_output_cap_truncated_turns": state.consecutive_output_cap_truncated_turns,
+            "escalation": "one_shot_reasoning_effort_step_down",
+            "loop_stop_condition": false,
+            "time_round_token_limit_driven": false,
+        }));
+    }
     state.append_user_message(recovery);
     state.append_trajectory(json!({
         "type": "empty_response_recovery_prompt",
         "turn": state.turn_count,
         "consecutive_empty_response_turns": state.consecutive_empty_response_turns,
+        "consecutive_output_cap_truncated_turns": state.consecutive_output_cap_truncated_turns,
+        "output_cap_truncated": truncation.is_some(),
         "repeated": repeated,
         "loop_stop_condition": false,
         "time_round_token_limit_driven": false,
@@ -29125,6 +29312,114 @@ mod tests {
             },
             prompt_policy: PromptPolicy::default(),
         })
+    }
+
+    #[test]
+    fn output_cap_truncation_detects_length_finish_reason_with_usage_signature() {
+        let details = json!({"completion_tokens": 16384, "reasoning_tokens": 16384});
+        let evidence = output_cap_truncated_empty_response(Some("length"), &details)
+            .expect("length finish reason must be detected");
+        assert_eq!(evidence.finish_reason, "length");
+        assert_eq!(evidence.completion_tokens, 16384);
+        assert_eq!(evidence.reasoning_tokens, 16384);
+        assert_eq!(
+            evidence.detected_by,
+            vec!["finish_reason".to_string(), "usage_signature".to_string()]
+        );
+    }
+
+    #[test]
+    fn output_cap_truncation_falls_back_to_usage_signature_without_finish_reason() {
+        let details = json!({"completion_tokens": 16384, "reasoning_tokens": 16384});
+        let evidence = output_cap_truncated_empty_response(None, &details)
+            .expect("reasoning-only usage signature must be detected");
+        assert_eq!(evidence.detected_by, vec!["usage_signature".to_string()]);
+        assert_eq!(evidence.finish_reason, "");
+    }
+
+    #[test]
+    fn output_cap_truncation_ignores_non_length_finish_reason() {
+        let details = json!({"completion_tokens": 16384, "reasoning_tokens": 16384});
+        assert!(output_cap_truncated_empty_response(Some("stop"), &details).is_none());
+    }
+
+    #[test]
+    fn output_cap_truncation_ignores_plain_empty_response() {
+        let details = json!({"completion_tokens": 1});
+        assert!(output_cap_truncated_empty_response(None, &details).is_none());
+        assert!(output_cap_truncated_empty_response(Some(""), &details).is_none());
+        // An explicit length reason stays authoritative even without usage counts.
+        assert!(output_cap_truncated_empty_response(Some("length"), &Value::Null).is_some());
+    }
+
+    #[test]
+    fn truncated_empty_recovery_names_the_cause_and_arms_escalation_once() {
+        let mut state = worker_state_for_unit_tests();
+        let truncation = output_cap_truncated_empty_response(
+            Some("length"),
+            &json!({"completion_tokens": 16384, "reasoning_tokens": 16384}),
+        );
+        state.turn_count = 1;
+        recover_no_tool_assistant_response(&mut state, "", false, truncation.as_ref());
+        assert_eq!(state.consecutive_output_cap_truncated_turns, 1);
+        assert!(!state.output_cap_escalation_pending);
+        assert!(!state.output_cap_escalation_used);
+        let recovery = state
+            .messages
+            .last()
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        assert!(recovery.contains("cut off at the per-turn output limit"));
+        assert!(!recovery.contains("no visible content and no tool calls"));
+        assert!(state
+            .trajectory
+            .iter()
+            .any(|event| event["type"] == json!("output_cap_truncated_empty_response")));
+
+        state.turn_count = 2;
+        recover_no_tool_assistant_response(&mut state, "", false, truncation.as_ref());
+        assert_eq!(state.consecutive_output_cap_truncated_turns, 2);
+        assert!(state.output_cap_escalation_pending);
+        assert!(state.output_cap_escalation_used);
+        assert!(state
+            .trajectory
+            .iter()
+            .any(|event| event["type"] == json!("output_cap_escalation_armed")));
+
+        // The escalation is one-shot: consuming the pending hint does not re-arm it.
+        state.output_cap_escalation_pending = false;
+        state.turn_count = 3;
+        recover_no_tool_assistant_response(&mut state, "", false, truncation.as_ref());
+        assert_eq!(state.consecutive_output_cap_truncated_turns, 3);
+        assert!(!state.output_cap_escalation_pending);
+    }
+
+    #[test]
+    fn plain_empty_recovery_keeps_generic_prompt_and_resets_truncation_streak() {
+        let mut state = worker_state_for_unit_tests();
+        let truncation = output_cap_truncated_empty_response(
+            Some("length"),
+            &json!({"completion_tokens": 16384, "reasoning_tokens": 16384}),
+        );
+        state.turn_count = 1;
+        recover_no_tool_assistant_response(&mut state, "", false, truncation.as_ref());
+        assert_eq!(state.consecutive_output_cap_truncated_turns, 1);
+
+        state.turn_count = 2;
+        recover_no_tool_assistant_response(&mut state, "", false, None);
+        assert_eq!(state.consecutive_output_cap_truncated_turns, 0);
+        assert!(!state.output_cap_escalation_pending);
+        let recovery = state
+            .messages
+            .last()
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        assert!(recovery.contains("no visible content and no tool calls"));
+        assert!(!recovery.contains("per-turn output limit"));
     }
 
     #[test]

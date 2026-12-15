@@ -1501,6 +1501,215 @@ def test_worker_keeps_recovering_after_repeated_blank_assistant_no_action_turns(
             assert event["empty_response_recovery_limit_stop_condition"] is False
 
 
+def _output_cap_truncated_response(
+    finish_reason: str = "length",
+    completion_tokens: int = 16384,
+    reasoning_tokens: int = 16384,
+):
+    """Scripted assistant turn cut off at the per-turn output limit."""
+
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content="",
+                    tool_calls=None,
+                    reasoning_content=None,
+                    provider_specific_fields={},
+                ),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage={
+            "prompt_tokens": 10,
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": reasoning_tokens,
+        },
+    )
+
+
+def _output_cap_role_config():
+    return RoleModelConfig(
+        provider="openai_compatible",
+        api="responses",
+        model="DeepSeek-Flash",
+        reasoning={"effort": "high"},
+        max_output_tokens=16384,
+        timeout_seconds=180,
+        max_retries=3,
+    )
+
+
+def test_worker_names_output_cap_truncation_in_recovery_and_trajectory(monkeypatch):
+    observed_messages = []
+    observed_kwargs = []
+    responses = [
+        _output_cap_truncated_response(),
+        _tool_call_response([_tool_call("call-1", "todo_write", {"items": []})]),
+        _done_response(),
+    ]
+
+    def fake_completion(**kwargs):
+        observed_messages.append(kwargs["messages"])
+        observed_kwargs.append(kwargs)
+        return _next_scripted_response(responses)
+
+    monkeypatch.setattr("bench.agent.litellm.completion", fake_completion)
+    agent = HLAgent()
+    agent.max_turns = 3
+
+    result = agent.run("finish task", {"task_id": "task-a"})
+
+    assert result.status == TrialStatus.UNVERIFIED
+    assert len(observed_messages) == 3
+    assert _observed_user_messages_containing(
+        observed_messages, "cut off at the per-turn output limit"
+    )
+    assert not _observed_user_messages_containing(
+        observed_messages, "no visible content and no tool calls"
+    )
+    truncation_events = [
+        event
+        for event in result.trajectory
+        if event["type"] == "output_cap_truncated_empty_response"
+    ]
+    assert len(truncation_events) == 1
+    assert truncation_events[0]["finish_reason"] == "length"
+    assert truncation_events[0]["completion_tokens"] == 16384
+    assert truncation_events[0]["reasoning_tokens"] == 16384
+    assert truncation_events[0]["consecutive_output_cap_truncated_turns"] == 1
+    assert truncation_events[0]["loop_stop_condition"] is False
+    # A single truncated turn stays on the prompt layer: no request-shape change.
+    assert not any(
+        event["type"] == "output_cap_escalation_armed" for event in result.trajectory
+    )
+    assert all("reasoning_effort" not in kwargs for kwargs in observed_kwargs)
+
+
+def test_worker_keeps_generic_empty_recovery_for_non_length_finish_reason(monkeypatch):
+    observed_messages = []
+    responses = [
+        _output_cap_truncated_response(finish_reason="stop"),
+        _done_response(),
+    ]
+
+    def fake_completion(**kwargs):
+        observed_messages.append(kwargs["messages"])
+        return _next_scripted_response(responses)
+
+    monkeypatch.setattr("bench.agent.litellm.completion", fake_completion)
+    agent = HLAgent()
+    agent.max_turns = 2
+
+    result = agent.run("finish task", {"task_id": "task-a"})
+
+    assert result.status == TrialStatus.UNVERIFIED
+    assert _observed_user_messages_containing(
+        observed_messages, "no visible content and no tool calls"
+    )
+    assert not _observed_user_messages_containing(
+        observed_messages, "per-turn output limit"
+    )
+    assert not any(
+        event["type"] == "output_cap_truncated_empty_response"
+        for event in result.trajectory
+    )
+
+
+def test_worker_steps_reasoning_effort_down_once_after_repeated_truncation(monkeypatch):
+    observed_kwargs = []
+    responses = [
+        _output_cap_truncated_response(),
+        _output_cap_truncated_response(),
+        _tool_call_response([_tool_call("call-1", "todo_write", {"items": []})]),
+        _done_response(),
+    ]
+
+    def fake_completion(**kwargs):
+        observed_kwargs.append(kwargs)
+        return _next_scripted_response(responses)
+
+    monkeypatch.setattr("bench.agent.litellm.completion", fake_completion)
+    agent = HLAgent(role_config=_output_cap_role_config())
+    agent.max_turns = 4
+
+    result = agent.run("finish task", {"task_id": "task-a"})
+
+    assert result.status == TrialStatus.UNVERIFIED
+    assert len(observed_kwargs) == 4
+    assert observed_kwargs[0]["reasoning_effort"] == {"effort": "high"}
+    assert observed_kwargs[1]["reasoning_effort"] == {"effort": "high"}
+    # Escalated request: one step down and no provider retries for that request.
+    assert observed_kwargs[2]["reasoning_effort"] == {"effort": "medium"}
+    assert observed_kwargs[2]["num_retries"] == 0
+    # One-shot: the next request returns to the configured request shape.
+    assert observed_kwargs[3]["reasoning_effort"] == {"effort": "high"}
+    assert observed_kwargs[3]["num_retries"] == 3
+    armed = [
+        event
+        for event in result.trajectory
+        if event["type"] == "output_cap_escalation_armed"
+    ]
+    assert len(armed) == 1
+    assert armed[0]["consecutive_output_cap_truncated_turns"] == 2
+    outcomes = [
+        event
+        for event in result.trajectory
+        if event["type"] == "output_cap_escalation_outcome"
+    ]
+    assert len(outcomes) == 1
+    assert outcomes[0]["outcome"] == "recovered"
+    assert outcomes[0]["escalation_disabled"] is False
+
+
+def test_worker_disables_output_cap_escalation_after_provider_error(monkeypatch):
+    observed_kwargs = []
+    responses = [
+        _output_cap_truncated_response(),
+        _output_cap_truncated_response(),
+        "provider_error",
+        _output_cap_truncated_response(),
+        _output_cap_truncated_response(),
+        _done_response(),
+    ]
+
+    def fake_completion(**kwargs):
+        observed_kwargs.append(kwargs)
+        response = _next_scripted_response(responses)
+        if response == "provider_error":
+            raise RuntimeError("provider rejected the reasoning effort override")
+        return response
+
+    monkeypatch.setattr("bench.agent.litellm.completion", fake_completion)
+    agent = HLAgent(role_config=_output_cap_role_config())
+    agent.max_turns = 6
+
+    result = agent.run("finish task", {"task_id": "task-a"})
+
+    assert result.status == TrialStatus.UNVERIFIED
+    assert len(observed_kwargs) == 6
+    assert observed_kwargs[2]["reasoning_effort"] == {"effort": "medium"}
+    assert observed_kwargs[2]["num_retries"] == 0
+    # The failed escalation is not retried on later truncation streaks.
+    for kwargs in observed_kwargs[3:]:
+        assert kwargs["reasoning_effort"] == {"effort": "high"}
+        assert kwargs["num_retries"] == 3
+    armed = [
+        event
+        for event in result.trajectory
+        if event["type"] == "output_cap_escalation_armed"
+    ]
+    assert len(armed) == 1
+    outcomes = [
+        event
+        for event in result.trajectory
+        if event["type"] == "output_cap_escalation_outcome"
+    ]
+    assert len(outcomes) == 1
+    assert outcomes[0]["outcome"] == "provider_error"
+    assert outcomes[0]["escalation_disabled"] is True
+
+
 def test_worker_recovers_from_llm_timeout_without_stopping(monkeypatch):
     observed_messages = []
     calls = []

@@ -369,9 +369,12 @@ class HLAgent(_base.HLAgent):
                     self.messages = list(event.get("messages") or [])
                     try:
                         response = _base.litellm.completion(
-                            **self._completion_kwargs_for_bridge(
-                                self.messages,
-                                list(event.get("tool_schemas") or []),
+                            **self._apply_request_hints(
+                                self._completion_kwargs_for_bridge(
+                                    self.messages,
+                                    list(event.get("tool_schemas") or []),
+                                ),
+                                event.get("request_hints"),
                             )
                         )
                     except Exception as exc:

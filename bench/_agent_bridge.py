@@ -44,6 +44,17 @@ from harness.tools.base import ToolResult
 
 from hl.types import TrialResult, TrialStatus
 
+# One-step reasoning-effort ladder used by the core's one-shot output-cap
+# escalation. Levels without a lower neighbor are absent on purpose: the
+# request is then left untouched instead of guessing a provider value.
+_OUTPUT_CAP_EFFORT_STEP_DOWN: dict[str, str] = {
+    "max": "high",
+    "xhigh": "high",
+    "high": "medium",
+    "medium": "low",
+    "low": "minimal",
+}
+
 
 @dataclass
 class HLAgent:
@@ -364,9 +375,12 @@ class HLAgent:
                     self.messages = list(event.get("messages") or [])
                     try:
                         response = litellm.completion(
-                            **self._completion_kwargs_for_bridge(
-                                self.messages,
-                                list(event.get("tool_schemas") or []),
+                            **self._apply_request_hints(
+                                self._completion_kwargs_for_bridge(
+                                    self.messages,
+                                    list(event.get("tool_schemas") or []),
+                                ),
+                                event.get("request_hints"),
                             )
                         )
                     except Exception as exc:
@@ -570,6 +584,50 @@ class HLAgent:
         )
         return kwargs
 
+    def _apply_request_hints(
+        self,
+        kwargs: dict[str, Any],
+        request_hints: Any,
+    ) -> dict[str, Any]:
+        """Apply one-shot per-request hints emitted by the Rust Worker core.
+
+        The core arms ``reasoning_effort_step_down`` after repeated turns that
+        were cut off at the per-turn output limit while still reasoning. The
+        step-down keeps the next turn inside the same output cap and the same
+        per-request timeout; retries are disabled for that single request so an
+        unexpected provider rejection cannot be retried. When no lower effort
+        level is configured the request is left untouched.
+        """
+
+        if not isinstance(request_hints, dict):
+            return kwargs
+        if request_hints.get("reasoning_effort_step_down") is not True:
+            return kwargs
+        effort = kwargs.get("reasoning_effort")
+        current = effort.get("effort") if isinstance(effort, dict) else effort
+        if not isinstance(current, str):
+            return kwargs
+        lowered = _OUTPUT_CAP_EFFORT_STEP_DOWN.get(current.strip().lower())
+        if lowered is None:
+            return kwargs
+        updated = dict(kwargs)
+        updated["reasoning_effort"] = (
+            {"effort": lowered} if isinstance(effort, dict) else lowered
+        )
+        if request_hints.get("disable_retries") is True:
+            updated["num_retries"] = 0
+        return updated
+
+    @staticmethod
+    def _choice_finish_reason(choice: Any) -> str | None:
+        finish_reason = getattr(choice, "finish_reason", None)
+        if finish_reason is None and isinstance(choice, dict):
+            finish_reason = choice.get("finish_reason")
+        if finish_reason is None:
+            return None
+        text = str(finish_reason).strip()
+        return text or None
+
     def _llm_response_payload(self, response: Any) -> dict[str, Any]:
         choice = response.choices[0]
         message = choice.message
@@ -593,6 +651,7 @@ class HLAgent:
                 "reasoning_content": self._message_reasoning_content(message),
                 "tool_calls": tool_calls,
             },
+            "finish_reason": self._choice_finish_reason(choice),
             "usage": counts,
             "usage_observation": observation,
             "usage_details": usage_details,
