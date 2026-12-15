@@ -1616,7 +1616,9 @@ def test_worker_keeps_generic_empty_recovery_for_non_length_finish_reason(monkey
     )
 
 
-def test_worker_steps_reasoning_effort_down_once_after_repeated_truncation(monkeypatch):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_worker_repeated_truncation_respects_reasoning_effort_policy(monkeypatch, pinned):
+    monkeypatch.setenv("HL_WORKER_PIN_REASONING_EFFORT", "1" if pinned else "0")
     observed_kwargs = []
     responses = [
         _output_cap_truncated_response(),
@@ -1639,6 +1641,11 @@ def test_worker_steps_reasoning_effort_down_once_after_repeated_truncation(monke
     assert len(observed_kwargs) == 4
     assert observed_kwargs[0]["reasoning_effort"] == {"effort": "high"}
     assert observed_kwargs[1]["reasoning_effort"] == {"effort": "high"}
+    if pinned:
+        assert all(call["reasoning_effort"] == {"effort": "high"} for call in observed_kwargs)
+        assert all(call["num_retries"] == 3 for call in observed_kwargs)
+        assert not any(e["type"] == "output_cap_escalation_armed" for e in result.trajectory)
+        return
     # Escalated request: one step down and no provider retries for that request.
     assert observed_kwargs[2]["reasoning_effort"] == {"effort": "medium"}
     assert observed_kwargs[2]["num_retries"] == 0
@@ -1662,12 +1669,14 @@ def test_worker_steps_reasoning_effort_down_once_after_repeated_truncation(monke
     assert outcomes[0]["escalation_disabled"] is False
 
 
-def test_worker_disables_output_cap_escalation_after_provider_error(monkeypatch):
+@pytest.mark.parametrize("outcome", ["provider_error", "still_empty"])
+def test_worker_disables_output_cap_escalation_after_unsuccessful_retry(monkeypatch, outcome):
+    monkeypatch.delenv("HL_WORKER_PIN_REASONING_EFFORT", raising=False)
     observed_kwargs = []
     responses = [
         _output_cap_truncated_response(),
         _output_cap_truncated_response(),
-        "provider_error",
+        "provider_error" if outcome == "provider_error" else _output_cap_truncated_response(finish_reason="stop"),
         _output_cap_truncated_response(),
         _output_cap_truncated_response(),
         _done_response(),
@@ -1706,7 +1715,7 @@ def test_worker_disables_output_cap_escalation_after_provider_error(monkeypatch)
         if event["type"] == "output_cap_escalation_outcome"
     ]
     assert len(outcomes) == 1
-    assert outcomes[0]["outcome"] == "provider_error"
+    assert outcomes[0]["outcome"] == outcome
     assert outcomes[0]["escalation_disabled"] is True
 
 

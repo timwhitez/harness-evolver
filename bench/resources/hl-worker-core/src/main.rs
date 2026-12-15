@@ -793,7 +793,8 @@ impl WorkerState {
             consecutive_output_cap_truncated_turns: 0,
             output_cap_escalation_pending: false,
             output_cap_escalation_used: false,
-            output_cap_escalation_disabled: false,
+            output_cap_escalation_disabled: std::env::var("HL_WORKER_PIN_REASONING_EFFORT")
+                .as_deref() == Ok("1"),
             pending_prose_completion_without_done_turn: 0,
             pending_completion_gate_repair_turn: 0,
             pending_post_verification_todo_finalization_turn: 0,
@@ -1643,6 +1644,8 @@ fn run_worker(stdin: &mut impl BufRead, state: &mut WorkerState) -> WorkerExit {
                 "provider_error"
             } else if output_cap_truncation.is_some() {
                 "still_truncated"
+            } else if response.message.tool_calls.is_empty() && content.trim().is_empty() {
+                "still_empty"
             } else {
                 "recovered"
             };
@@ -22512,7 +22515,7 @@ fn output_cap_truncated_empty_response(
         .to_ascii_lowercase();
     let completion_tokens = usage_detail_i64(usage_details, "completion_tokens");
     let reasoning_tokens = usage_detail_i64(usage_details, "reasoning_tokens");
-    let usage_signature = reasoning_tokens > 0 && reasoning_tokens >= completion_tokens;
+    let usage_signature = reasoning_tokens > 0 && reasoning_tokens == completion_tokens;
     let length_finish_reason = matches!(
         normalized_finish_reason.as_str(),
         "length" | "max_tokens" | "max_output_tokens"
@@ -29348,6 +29351,12 @@ mod tests {
         let details = json!({"completion_tokens": 1});
         assert!(output_cap_truncated_empty_response(None, &details).is_none());
         assert!(output_cap_truncated_empty_response(Some(""), &details).is_none());
+        for invalid in [
+            json!({"reasoning_tokens": 12}),
+            json!({"reasoning_tokens": 12, "completion_tokens": 2}),
+        ] {
+            assert!(output_cap_truncated_empty_response(None, &invalid).is_none());
+        }
         // An explicit length reason stays authoritative even without usage counts.
         assert!(output_cap_truncated_empty_response(Some("length"), &Value::Null).is_some());
     }
@@ -29355,6 +29364,7 @@ mod tests {
     #[test]
     fn truncated_empty_recovery_names_the_cause_and_arms_escalation_once() {
         let mut state = worker_state_for_unit_tests();
+        state.output_cap_escalation_disabled = false;
         let truncation = output_cap_truncated_empty_response(
             Some("length"),
             &json!({"completion_tokens": 16384, "reasoning_tokens": 16384}),
